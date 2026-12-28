@@ -17,6 +17,12 @@ static const char* TAG = "TriadaOS";
 
 static TriadaSettings s_settings;
 
+static void apply_log_level(uint8_t level) {
+    static const esp_log_level_t k_map[5] = {
+        ESP_LOG_NONE, ESP_LOG_ERROR, ESP_LOG_WARN, ESP_LOG_INFO, ESP_LOG_DEBUG};
+    esp_log_level_set("*", k_map[level > 4 ? 3 : level]);
+}
+
 /* ---- UI platform hooks ---- */
 
 static uint32_t hook_millis(void* ctx) {
@@ -70,6 +76,7 @@ static void hook_settings_changed(void* ctx, const TriadaSettings* s) {
     (void)ctx;
     if(!s) return;
     s_settings = *s;
+    apply_log_level(s->log_level);
     triada_board_settings_save(s);
     triada_board_set_backlight(s->brightness);
 }
@@ -114,6 +121,7 @@ void app_main(void) {
     }
 
     triada_board_settings_load(&s_settings);
+    apply_log_level(s_settings.log_level);
     triada_apps_register();
     ESP_LOGI(TAG, "TriadaOS %s: brightness=%u dim=%us sleep=%us rows=%u theme=%s", TRIADAOS_VERSION,
              (unsigned)s_settings.brightness, (unsigned)s_settings.dim_sec,
@@ -145,6 +153,9 @@ void app_main(void) {
     }
     triada_board_flush(triada_ui_framebuffer(ui));
 
+    bool low_bat_warn = false;
+    uint32_t low_bat_ms = 0;
+
     while(1) {
         TriadaKey key;
         TriadaKeyEvent ev;
@@ -154,6 +165,27 @@ void app_main(void) {
 
         const TriadaSettings* cur = triada_ui_settings(ui);
         if(cur) triada_board_idle_tick(cur);
+
+        /* Low charge: show a warning and go to deep sleep (unless charging). */
+        int pct = -1;
+        float volts = 0.0f;
+        bool charging = false;
+        if(triada_board_battery(&pct, &volts, &charging) && pct >= 0) {
+            if(pct <= 5 && !charging) {
+                uint32_t now = triada_board_millis();
+                if(!low_bat_warn) {
+                    low_bat_warn = true;
+                    low_bat_ms = now;
+                    triada_ui_toast(ui, "Low battery! Sleeping...");
+                    triada_ui_invalidate(ui);
+                } else if((now - low_bat_ms) >= 2500u) {
+                    ESP_LOGW(TAG, "battery %d%% - entering deep sleep", pct);
+                    triada_board_sleep_now();
+                }
+            } else if(pct > 8 || charging) {
+                low_bat_warn = false;
+            }
+        }
 
         if(triada_ui_tick(ui)) {
             triada_board_flush(triada_ui_framebuffer(ui));

@@ -19,7 +19,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cl /nologo /std:c11 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_subghz\include /Fe:test_subghz.exe test_subghz_core.c ..\..\components\triada_subghz\src\triada_subghz_core.c
+cl /nologo /std:c11 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_subghz\include /Fe:test_subghz.exe test_subghz_core.c ..\..\components\triada_subghz\src\triada_subghz_core.c ..\..\components\triada_subghz\src\triada_subghz_protocols.c
 if errorlevel 1 exit /b 1
 
 test_subghz.exe

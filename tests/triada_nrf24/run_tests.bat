@@ -23,4 +23,10 @@ cl /nologo /std:c11 /W4 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_nrf2
 if errorlevel 1 exit /b 1
 
 test_nrf24.exe
+if errorlevel 1 exit /b 1
+
+cl /nologo /std:c11 /W4 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_nrf24\include /Fe:test_mj.exe test_mj_core.c ..\..\components\triada_nrf24\src\triada_nrf24_core.c ..\..\components\triada_nrf24\src\triada_nrf24_mj.c
+if errorlevel 1 exit /b 1
+
+test_mj.exe
 exit /b %errorlevel%

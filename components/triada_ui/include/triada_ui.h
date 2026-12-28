@@ -32,6 +32,7 @@ typedef struct {
     uint16_t sleep_sec; /* deep sleep timeout */
     uint8_t list_rows; /* 4..8 rows per list page */
     char theme[16]; /* theme pack name, e.g. "dark-blue" */
+    uint8_t log_level; /* USB console logs: 0=off 1=error 2=warn 3=info 4=debug */
 } TriadaSettings;
 
 typedef struct {
@@ -97,6 +98,9 @@ void triada_ui_invalidate(TriadaUi* ui);
 
 /* Swap the look: colours, metrics and font roles are all in TriadaTheme. */
 void triada_ui_set_theme(TriadaUi* ui, const TriadaTheme* theme);
+
+/* Human-readable name of a log level setting (0=off .. 4=debug). */
+const char* triada_ui_log_level_name(uint8_t level);
 
 /* Boot splash frame: draws the animated TriadaOS splash for time t_ms
  * (0..1400) on a 320x170 canvas using the given theme. */

@@ -12,6 +12,7 @@ typedef enum {
     SYS_DIM,
     SYS_SLEEP,
     SYS_ROWS,
+    SYS_LOG,
     SYS_SD,
     SYS_MEM,
     SYS_VERSION,
@@ -78,6 +79,10 @@ static void system_item_format(
     case SYS_ROWS:
         snprintf(label, label_cap, "List rows");
         snprintf(value, value_cap, "%d", system_rows(ui));
+        break;
+    case SYS_LOG:
+        snprintf(label, label_cap, "USB logs");
+        snprintf(value, value_cap, "%s", triada_ui_log_level_name(ui->settings.log_level));
         break;
     case SYS_SD:
         snprintf(label, label_cap, "SD card");
@@ -165,6 +170,11 @@ static void cycle_system_value(TriadaUi* ui, int delta) {
         ui_list_fix(&s_state.list);
         break;
     }
+    case SYS_LOG: {
+        int lv = ((int)s->log_level + delta + 5) % 5;
+        s->log_level = (uint8_t)lv;
+        break;
+    }
     default:
         return;
     }
@@ -179,6 +189,7 @@ static void system_reset_confirmed(TriadaUi* ui, void* ctx) {
     ui->settings.dim_sec = 180;
     ui->settings.sleep_sec = 300;
     ui->settings.list_rows = 7;
+    ui->settings.log_level = 3;
     ui->th = triada_theme_by_name("dark-blue");
     snprintf(ui->settings.theme, sizeof(ui->settings.theme), "%s", ui->th->name);
     if(ui->p.settings_changed) ui->p.settings_changed(ui->p.ctx, &ui->settings);

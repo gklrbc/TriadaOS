@@ -39,13 +39,23 @@ static bool nrf_ensure(void) {
 /* Root menu                                                                 */
 /* ------------------------------------------------------------------------- */
 
-enum { NRF_ITEM_SPECTRUM = 0, NRF_ITEM_JAMMER, NRF_ITEM_BLESPAM, NRF_ITEM_DIAG, NRF_ITEM_COUNT };
+enum {
+    NRF_ITEM_SPECTRUM = 0,
+    NRF_ITEM_JAMMER,
+    NRF_ITEM_BLESPAM,
+    NRF_ITEM_MOUSEJACK,
+    NRF_ITEM_SNIFFER,
+    NRF_ITEM_DIAG,
+    NRF_ITEM_COUNT
+};
 
 static TriadaList s_menu_list;
 
 static TriadaScreen* nrf_spectrum_screen(void);
 static TriadaScreen* nrf_jammer_screen(void);
 static TriadaScreen* nrf_blespam_screen(void);
+static TriadaScreen* nrf_mj_screen(void);
+static TriadaScreen* nrf_sniffer_screen(void);
 static TriadaScreen* nrf_diag_screen(void);
 
 static void nrf_menu_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -79,6 +89,12 @@ static bool nrf_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triad
         case NRF_ITEM_BLESPAM:
             ui_push(ui, nrf_blespam_screen(), +1);
             break;
+        case NRF_ITEM_MOUSEJACK:
+            ui_push(ui, nrf_mj_screen(), +1);
+            break;
+        case NRF_ITEM_SNIFFER:
+            ui_push(ui, nrf_sniffer_screen(), +1);
+            break;
         default:
             ui_push(ui, nrf_diag_screen(), +1);
             break;
@@ -110,6 +126,14 @@ static void nrf_menu_row(
         break;
     case NRF_ITEM_BLESPAM:
         snprintf(label, label_cap, "BLE spam (nRF24)");
+        value[0] = '\0';
+        break;
+    case NRF_ITEM_MOUSEJACK:
+        snprintf(label, label_cap, "MouseJack");
+        value[0] = '\0';
+        break;
+    case NRF_ITEM_SNIFFER:
+        snprintf(label, label_cap, "ESB sniffer (raw)");
         value[0] = '\0';
         break;
     case NRF_ITEM_DIAG:
@@ -258,12 +282,31 @@ static TriadaScreen* nrf_spectrum_screen(void) {
 /* Jammer                                                                    */
 /* ------------------------------------------------------------------------- */
 
-enum { JAM_ITEM_PRESET = 0, JAM_ITEM_STRAT, JAM_ITEM_CH, JAM_ITEM_RUN, JAM_ITEM_STATUS, JAM_ITEM_COUNT };
+enum {
+    JAM_ITEM_PRESET = 0,
+    JAM_ITEM_STRAT,
+    JAM_ITEM_CH,
+    JAM_ITEM_PA,
+    JAM_ITEM_RATE,
+    JAM_ITEM_DWELL,
+    JAM_ITEM_RAND,
+    JAM_ITEM_BURST,
+    JAM_ITEM_RUN,
+    JAM_ITEM_STATUS,
+    JAM_ITEM_COUNT
+};
 
 static TriadaList s_jam_list;
 static triada_nrf_jam_preset_t s_jam_preset = TRIADA_NRF_JAM_BT_CLASSIC;
 static triada_nrf_jam_strategy_t s_jam_strat = TRIADA_NRF_STRAT_AUTO;
 static uint8_t s_jam_fixed_ch = 40;
+static uint8_t s_jam_pa = 3; /* 0..3 -> -18..0 dBm */
+static uint8_t s_jam_rate = 0; /* 0=1M, 1=2M, 2=250k */
+static uint8_t s_jam_dwell_idx = 0; /* 0=max speed */
+static bool s_jam_rand = false;
+static uint8_t s_jam_burst_idx = 2; /* 6 */
+static const uint32_t k_jam_dwell[5] = {0, 130, 200, 400, 800};
+static const uint8_t k_jam_burst[6] = {1, 2, 4, 8, 16, 32};
 static bool s_jam_active;
 static uint32_t s_jam_start_ms;
 static uint32_t s_jam_last_ui_ms;
@@ -275,6 +318,11 @@ static void nrf_jam_start(TriadaUi* ui) {
     triada_nrf_jam_defaults(&cfg, s_jam_preset);
     cfg.strategy = s_jam_strat;
     cfg.fixed_ch = s_jam_fixed_ch;
+    cfg.pa_level = s_jam_pa;
+    cfg.data_rate = s_jam_rate;
+    cfg.dwell_us = k_jam_dwell[s_jam_dwell_idx % 5u];
+    cfg.random_hop = s_jam_rand;
+    cfg.burst_count = k_jam_burst[s_jam_burst_idx % 6u];
     if(!triada_nrf_jam_start(&s_nrf, &cfg)) {
         triada_ui_toast(ui, "Jammer start failed");
         return;
@@ -321,6 +369,20 @@ static void nrf_jam_cycle(int delta) {
         if(ch < 0) ch = 84;
         if(ch > 84) ch = 0;
         s_jam_fixed_ch = (uint8_t)ch;
+    } else if(sel == JAM_ITEM_PA) {
+        int v = ((int)s_jam_pa + delta + 4) % 4;
+        s_jam_pa = (uint8_t)v;
+    } else if(sel == JAM_ITEM_RATE) {
+        int v = ((int)s_jam_rate + delta + 3) % 3;
+        s_jam_rate = (uint8_t)v;
+    } else if(sel == JAM_ITEM_DWELL) {
+        int v = ((int)s_jam_dwell_idx + delta + 5) % 5;
+        s_jam_dwell_idx = (uint8_t)v;
+    } else if(sel == JAM_ITEM_RAND) {
+        s_jam_rand = !s_jam_rand;
+    } else if(sel == JAM_ITEM_BURST) {
+        int v = ((int)s_jam_burst_idx + delta + 6) % 6;
+        s_jam_burst_idx = (uint8_t)v;
     }
 }
 
@@ -419,6 +481,33 @@ static void nrf_jammer_row(
     case JAM_ITEM_CH:
         snprintf(label, label_cap, "Fixed channel");
         snprintf(value, value_cap, "%u", (unsigned)s_jam_fixed_ch);
+        break;
+    case JAM_ITEM_PA: {
+        static const char* const k_pa[4] = {"-18 dBm", "-12 dBm", "-6 dBm", "0 dBm"};
+        snprintf(label, label_cap, "PA level");
+        snprintf(value, value_cap, "%s", k_pa[s_jam_pa & 3u]);
+        break;
+    }
+    case JAM_ITEM_RATE: {
+        static const char* const k_rate[3] = {"1 Mbps", "2 Mbps", "250 kbps"};
+        snprintf(label, label_cap, "Data rate");
+        snprintf(value, value_cap, "%s", k_rate[s_jam_rate % 3u]);
+        break;
+    }
+    case JAM_ITEM_DWELL: {
+        snprintf(label, label_cap, "Dwell");
+        uint32_t dw = k_jam_dwell[s_jam_dwell_idx % 5u];
+        if(dw == 0) snprintf(value, value_cap, "max speed");
+        else snprintf(value, value_cap, "%lu us", (unsigned long)dw);
+        break;
+    }
+    case JAM_ITEM_RAND:
+        snprintf(label, label_cap, "Random hop");
+        snprintf(value, value_cap, "%s", s_jam_rand ? "yes" : "no");
+        break;
+    case JAM_ITEM_BURST:
+        snprintf(label, label_cap, "Burst / ch");
+        snprintf(value, value_cap, "%u", (unsigned)k_jam_burst[s_jam_burst_idx % 6u]);
         break;
     case JAM_ITEM_RUN:
         snprintf(label, label_cap, "Jammer");
@@ -613,6 +702,462 @@ static TriadaScreen k_nrf_spam = {
 
 static TriadaScreen* nrf_blespam_screen(void) {
     return &k_nrf_spam;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Raw ESB sniffer: ring of captured packets + hex detail                    */
+/* ------------------------------------------------------------------------- */
+
+#define NRF_SNIFF_RING 24
+
+static triada_nrf_esb_packet_t s_sn_ring[NRF_SNIFF_RING];
+static int s_sn_head;
+static int s_sn_count;
+static TriadaList s_sn_list;
+static bool s_sn_running;
+static uint32_t s_sn_last_ui;
+static triada_nrf_esb_packet_t s_sn_sel_pkt;
+static char s_sn_title[40];
+
+static const triada_nrf_esb_packet_t* sn_pkt_at(int index) {
+    if(index < 0 || index >= s_sn_count) return NULL;
+    int pos = (s_sn_head - 1 - index + NRF_SNIFF_RING * 2) % NRF_SNIFF_RING;
+    return &s_sn_ring[pos];
+}
+
+static TriadaScreen* nrf_sn_detail_screen(void);
+
+static void nrf_sn_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    nrf_ensure();
+    s_sn_head = 0;
+    s_sn_count = 0;
+    ui_list_init(&s_sn_list, 0, 6);
+    s_sn_last_ui = 0;
+    s_sn_running = s_nrf_ready && triada_nrf_sniff_start(&s_nrf);
+    if(!s_sn_running && s_nrf_ready) triada_ui_toast(ui, "Sniffer start failed");
+    ui->dirty = true;
+}
+
+static void nrf_sn_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(s_sn_running) {
+        triada_nrf_sniff_stop(&s_nrf);
+        s_sn_running = false;
+    }
+    if(s_nrf_ready) triada_nrf24_power_down(&s_nrf);
+}
+
+static bool nrf_sn_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(!s_sn_running || !s_nrf_ready) return false;
+    triada_nrf_esb_packet_t pkt;
+    bool got = false;
+    bool dirty = false;
+    /* drain up to 4 packets per tick so bursts do not stall the UI */
+    for(int i = 0; i < 4; i++) {
+        if(!triada_nrf_sniff_poll(&s_nrf, &pkt, 1500)) break;
+        s_sn_ring[s_sn_head] = pkt;
+        s_sn_head = (s_sn_head + 1) % NRF_SNIFF_RING;
+        if(s_sn_count < NRF_SNIFF_RING) s_sn_count++;
+        got = true;
+        dirty = true;
+    }
+    if(got) {
+        s_sn_list.count = s_sn_count;
+        ui_list_fix(&s_sn_list);
+    }
+    if(dirty || (now_ms - s_sn_last_ui) >= 300u) {
+        s_sn_last_ui = now_ms;
+        return true;
+    }
+    return false;
+}
+
+static bool nrf_sn_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_sn_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_sn_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        const triada_nrf_esb_packet_t* p = sn_pkt_at(s_sn_list.sel);
+        if(!p) return true;
+        s_sn_sel_pkt = *p;
+        snprintf(s_sn_title, sizeof(s_sn_title), "ch %u  len %u", (unsigned)p->channel,
+                 (unsigned)p->length);
+        ui_push(ui, nrf_sn_detail_screen(), +1);
+        return true;
+    }
+    return false;
+}
+
+static void nrf_sn_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    TriadaUi* ui = (TriadaUi*)ctx;
+    (void)selected;
+    const triada_nrf_esb_packet_t* p = sn_pkt_at(index);
+    if(!p) return;
+    snprintf(label, label_cap, "ch %u  len %u  %02X:%02X:%02X", (unsigned)p->channel,
+             (unsigned)p->length, p->address[0], p->address[1], p->address[2]);
+    if(p->length >= 2) snprintf(value, value_cap, "%02X %02X", p->payload[0], p->payload[1]);
+    else if(p->length == 1) snprintf(value, value_cap, "%02X", p->payload[0]);
+    else value[0] = '\0';
+    *value_color = ui->th->accent_hi;
+}
+
+static void nrf_sn_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    if(!s_nrf_ready) {
+        const char* msg = "nRF24 not detected";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, r.y + r.h / 2 - 8,
+                 msg, th->font_text, th->red);
+        return;
+    }
+    char head[48];
+    snprintf(head, sizeof(head), "%s  packets %d", s_sn_running ? "Sniffing ESB..." : "Paused",
+             s_sn_count);
+    gfx_text_clip(c, 8, r.y + 3, TRIADA_SCREEN_W - 16, head, th->font_text, th->accent_hi);
+    if(s_sn_count == 0) {
+        const char* msg = "Waiting for ESB traffic...";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, r.y + 64, msg,
+                 th->font_text, th->dim);
+        return;
+    }
+    TriadaRect lr = r;
+    lr.y += 18;
+    lr.h -= 18;
+    ui_list_draw(c, th, lr, &s_sn_list, nrf_sn_row, ui);
+}
+
+static const TriadaScreenOps k_nrf_sn_ops = {
+    .name = "nrf24-sniffer",
+    .enter = nrf_sn_enter,
+    .exit = nrf_sn_exit,
+    .input = nrf_sn_input,
+    .draw = nrf_sn_draw,
+    .tick = nrf_sn_tick,
+};
+
+static TriadaScreen k_nrf_sn = {
+    .ops = &k_nrf_sn_ops,
+    .title = "ESB sniffer",
+    .hints = "UP/DW scroll   SEL packet   hold UP back",
+};
+
+static TriadaScreen* nrf_sniffer_screen(void) {
+    return &k_nrf_sn;
+}
+
+/* ---- packet detail (hex dump) ---- */
+
+static void nrf_sn_detail_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 8, y = r.y + 4, w = TRIADA_SCREEN_W - 16, h = r.h - 8;
+    gfx_fill_round_rect(c, x, y, w, h, th->radius, th->surface);
+    gfx_round_frame(c, x, y, w, h, th->radius, th->border);
+    const triada_nrf_esb_packet_t* p = &s_sn_sel_pkt;
+
+    char line[48];
+    snprintf(line, sizeof(line), "Addr %02X:%02X:%02X:%02X:%02X", p->address[0], p->address[1],
+             p->address[2], p->address[3], p->address[4]);
+    gfx_text(c, x + 10, y + 8, line, th->font_text, th->accent_hi);
+    snprintf(line, sizeof(line), "ch %u  len %u  crc %s", (unsigned)p->channel, (unsigned)p->length,
+             p->crc_ok ? "ok" : "no");
+    gfx_text(c, x + 10, y + 24, line, th->font_text, th->dim);
+
+    int ty = y + 44;
+    int len = p->length > 32 ? 32 : p->length;
+    for(int off = 0; off < len && ty <= y + h - 14; off += 10) {
+        char hex[40];
+        int n = 0;
+        for(int i = 0; i < 10 && off + i < len; i++) {
+            n += snprintf(hex + n, sizeof(hex) - (size_t)n, "%02X ", p->payload[off + i]);
+        }
+        gfx_text(c, x + 12, ty, hex, th->font_text, th->text);
+        ty += 16;
+    }
+}
+
+static const TriadaScreenOps k_nrf_sn_detail_ops = {
+    .name = "nrf24-sniffer-detail",
+    .draw = nrf_sn_detail_draw,
+};
+
+static TriadaScreen k_nrf_sn_detail = {
+    .ops = &k_nrf_sn_detail_ops,
+    .title = "",
+    .hints = "hold UP back",
+};
+
+static TriadaScreen* nrf_sn_detail_screen(void) {
+    k_nrf_sn_detail.title = s_sn_title;
+    return &k_nrf_sn_detail;
+}
+
+/* ------------------------------------------------------------------------- */
+/* MouseJack: promiscuous ESB scan + HID injection                           */
+/* ------------------------------------------------------------------------- */
+
+#define NRF_MJ_MAX_TARGETS 16
+#define NRF_MJ_ROWS 6
+
+static triada_nrf_mj_target_t s_mj_targets[NRF_MJ_MAX_TARGETS];
+static size_t s_mj_count;
+static TriadaList s_mj_list;
+static uint32_t s_mj_last_ui_ms;
+static bool s_mj_scanning;
+static int s_mj_sel;
+static char s_mj_attack_title[40];
+
+static void nrf_mj_format_addr(const uint8_t addr[5], char* out, size_t cap) {
+    snprintf(out, cap, "%02X:%02X:%02X:%02X:%02X", addr[0], addr[1], addr[2], addr[3], addr[4]);
+}
+
+static TriadaScreen* nrf_mj_attack_screen(void);
+
+static void nrf_mj_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    nrf_ensure();
+    s_mj_count = 0;
+    memset(s_mj_targets, 0, sizeof(s_mj_targets));
+    ui_list_init(&s_mj_list, 0, NRF_MJ_ROWS);
+    s_mj_last_ui_ms = 0;
+    s_mj_scanning = s_nrf_ready && triada_nrf_sniff_start(&s_nrf);
+    if(!s_mj_scanning && s_nrf_ready) triada_ui_toast(ui, "Sniffer start failed");
+    ui->dirty = true;
+}
+
+static void nrf_mj_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(s_mj_scanning) {
+        triada_nrf_sniff_stop(&s_nrf);
+        s_mj_scanning = false;
+    }
+    if(s_nrf_ready) triada_nrf24_power_down(&s_nrf);
+}
+
+static bool nrf_mj_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(!s_mj_scanning || !s_nrf_ready) return false;
+    bool added = triada_nrf_mj_scan_poll(
+        &s_nrf, s_mj_targets, NRF_MJ_MAX_TARGETS, &s_mj_count, 3000);
+    s_mj_list.count = (int)s_mj_count;
+    ui_list_fix(&s_mj_list);
+    if(added || (now_ms - s_mj_last_ui_ms) >= 250u) {
+        s_mj_last_ui_ms = now_ms;
+        return true;
+    }
+    return false;
+}
+
+static bool nrf_mj_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_mj_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_mj_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        if(s_mj_count == 0) return true;
+        s_mj_sel = s_mj_list.sel;
+        const triada_nrf_mj_target_t* t = &s_mj_targets[s_mj_sel];
+        char a[24];
+        nrf_mj_format_addr(t->address, a, sizeof(a));
+        snprintf(s_mj_attack_title, sizeof(s_mj_attack_title), "%s %s", triada_nrf_mj_type_name(t->type), a);
+        ui_push(ui, nrf_mj_attack_screen(), +1);
+        return true;
+    }
+    return false;
+}
+
+static void nrf_mj_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    TriadaUi* ui = (TriadaUi*)ctx;
+    (void)selected;
+    if(index < 0 || index >= (int)s_mj_count) return;
+    const triada_nrf_mj_target_t* t = &s_mj_targets[index];
+    char a[24];
+    nrf_mj_format_addr(t->address, a, sizeof(a));
+    snprintf(label, label_cap, "[%s] %s", triada_nrf_mj_type_name(t->type), a);
+    snprintf(value, value_cap, "ch%u x%u", (unsigned)t->channel, (unsigned)t->hits);
+    if(t->type == TRIADA_NRF_MJ_MS_CRYPT) *value_color = ui->th->yellow;
+    else if(t->type == TRIADA_NRF_MJ_LOGITECH) *value_color = ui->th->accent_hi;
+    else *value_color = ui->th->green;
+}
+
+static void nrf_mj_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int y0 = r.y + 3;
+    if(!s_nrf_ready) {
+        const char* msg = "nRF24 not detected";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, r.y + r.h / 2 - 8,
+                 msg, th->font_text, th->red);
+        return;
+    }
+    char head[48];
+    snprintf(head, sizeof(head), "%s  targets %u", s_mj_scanning ? "Sniffing ESB..." : "Paused",
+             (unsigned)s_mj_count);
+    gfx_text_clip(c, 8, y0, TRIADA_SCREEN_W - 16, head, th->font_text, th->accent_hi);
+    if(s_mj_count == 0 && !s_mj_scanning) {
+        const char* msg = "Sniffer is not running";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, r.y + r.h / 2,
+                 msg, th->font_text, th->dim);
+        return;
+    }
+    if(s_mj_count == 0) {
+        const char* msg = "Use a wireless mouse or keyboard...";
+        int w = gfx_text_width(msg, th->font_text);
+        gfx_text(c, (TRIADA_SCREEN_W - w) / 2, r.y + 64, msg, th->font_text, th->dim);
+        return;
+    }
+    TriadaRect lr = r;
+    lr.y += 18;
+    lr.h -= 18;
+    ui_list_draw(c, th, lr, &s_mj_list, nrf_mj_row, ui);
+}
+
+static const TriadaScreenOps k_nrf_mj_ops = {
+    .name = "nrf24-mousejack",
+    .enter = nrf_mj_enter,
+    .exit = nrf_mj_exit,
+    .input = nrf_mj_input,
+    .draw = nrf_mj_draw,
+    .tick = nrf_mj_tick,
+};
+
+static TriadaScreen k_nrf_mj = {
+    .ops = &k_nrf_mj_ops,
+    .title = "MouseJack scan",
+    .hints = "UP/DW select   SEL attack   hold UP back",
+};
+
+static TriadaScreen* nrf_mj_screen(void) {
+    return &k_nrf_mj;
+}
+
+/* ---- attack screen ---- */
+
+static void nrf_mj_attack_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    if(s_mj_scanning) {
+        triada_nrf_sniff_stop(&s_nrf);
+        s_mj_scanning = false;
+    }
+    ui->dirty = true;
+}
+
+static void nrf_mj_attack_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    /* leave TX mode and resume promiscuous sniffing for the scan screen below */
+    if(s_nrf_ready) {
+        triada_nrf_sniff_stop(&s_nrf);
+        s_mj_scanning = triada_nrf_sniff_start(&s_nrf);
+    }
+}
+
+static void nrf_mj_inject_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    if(!text || !text[0]) {
+        triada_ui_toast(ui, "Empty text");
+        return;
+    }
+    if(!s_nrf_ready) {
+        triada_ui_toast(ui, "nRF24 not detected");
+        return;
+    }
+    if(s_mj_sel < 0 || s_mj_sel >= (int)s_mj_count) return;
+    bool ok = triada_nrf_mj_inject_text(&s_nrf, &s_mj_targets[s_mj_sel], text);
+    triada_ui_toast(ui, ok ? "HID text sent" : "Injection failed");
+    ui->dirty = true;
+}
+
+static bool nrf_mj_attack_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        ui_text_input(ui, "Text to inject (HID)", "", false, 64, nrf_mj_inject_done, NULL);
+        return true;
+    }
+    return false;
+}
+
+static void nrf_mj_attack_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 10, y = r.y + 6, w = TRIADA_SCREEN_W - 20, h = r.h - 12;
+    gfx_fill_round_rect(c, x, y, w, h, th->radius, th->surface);
+    gfx_round_frame(c, x, y, w, h, th->radius, th->border);
+    if(s_mj_sel < 0 || s_mj_sel >= (int)s_mj_count) return;
+    const triada_nrf_mj_target_t* t = &s_mj_targets[s_mj_sel];
+    char a[24];
+    nrf_mj_format_addr(t->address, a, sizeof(a));
+    char buf[48];
+
+    gfx_text(c, x + 12, y + 10, "Target", th->font_text, th->dim);
+    gfx_text(c, x + 14, y + 28, a, th->font_title, th->accent_hi);
+    gfx_hline(c, x + 12, y + 54, w - 24, th->border);
+    int ty = y + 62;
+    snprintf(buf, sizeof(buf), "%s%s", triada_nrf_mj_type_name(t->type),
+             t->type == TRIADA_NRF_MJ_MS_CRYPT ? "  (encrypted payload)" : "");
+    gfx_text(c, x + 14, ty, "Device", th->font_text, th->dim);
+    gfx_text(c, x + 88, ty, buf, th->font_text, th->text);
+    ty += 17;
+    snprintf(buf, sizeof(buf), "channel %u   hits %u", (unsigned)t->channel, (unsigned)t->hits);
+    gfx_text(c, x + 14, ty, "RF", th->font_text, th->dim);
+    gfx_text(c, x + 88, ty, buf, th->font_text, th->text);
+    ty += 17;
+    gfx_text(c, x + 14, ty, "SEL  type text to inject", th->font_text,
+             t->type == TRIADA_NRF_MJ_MS_CRYPT ? th->yellow : th->accent_hi);
+}
+
+static const TriadaScreenOps k_nrf_mj_attack_ops = {
+    .name = "nrf24-mousejack-attack",
+    .enter = nrf_mj_attack_enter,
+    .exit = nrf_mj_attack_exit,
+    .input = nrf_mj_attack_input,
+    .draw = nrf_mj_attack_draw,
+};
+
+static TriadaScreen k_nrf_mj_attack = {
+    .ops = &k_nrf_mj_attack_ops,
+    .title = "",
+    .hints = "SEL inject text   hold UP back",
+};
+
+static TriadaScreen* nrf_mj_attack_screen(void) {
+    k_nrf_mj_attack.title = s_mj_attack_title;
+    return &k_nrf_mj_attack;
 }
 
 /* ------------------------------------------------------------------------- */

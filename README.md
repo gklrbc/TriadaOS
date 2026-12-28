@@ -14,15 +14,22 @@ press Reset while holding UP.
   toasts, on-screen keyboard, smooth transitions.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
-- **Sub-GHz (CC1101)**: RSSI spectrum, record/replay OOK, Flipper-compatible `.sub` files
+- **Sub-GHz (CC1101)**: RSSI spectrum, record/replay OOK (custom frequency 290–930 MHz),
+  save captured signals as Flipper `.sub` (RAW / static protocols), on-device protocol analyzer
+  (Princeton/PWM, CAME 12/24, Nice FLO, GateTX, Linear: TE, bits, key, repeats, inverted polarity),
+  PWM brute force (bits, TE, start key, count, repeats), `.sub` browser/replay + analyze from file
   (315 / 433.92 / 868.3 / 915 MHz).
 - **2.4 GHz (nRF24)**: 125-channel RPD spectrum, BLE advertising spam, jammer
-  (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH).
+  (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH; PA level,
+  data rate, dwell, random hop, burst, live hops/s), **ESB raw sniffer** (packet list + hex dump),
+  **MouseJack**: promiscuous ESB scan for Microsoft / Logitech dongles + HID text injection.
 - **WiFi**: credentials from `wifi.txt` on SD, SNTP sync, network scan, deauth.
 - **BLE**: device scan, BLE spam.
 - **IR**: learn/save/send (NEC, NECext, Samsung32, SIRC, RC5/RC5X, RC6, RAW), Flipper `.ir`
   library on SD (`/ext/infrared/`), IR jammer.
-- **Files**: simple SD browser.
+- **Files**: SD browser with text / hex preview of files (first 1 KB).
+- **System**: menu with vector icons, theme picker, USB log level (off/error/warn/info/debug),
+  low-battery warning + auto sleep.
 - Works with or without the SD card; settings live in `/ext/triadaos/settings.cfg`.
 
 ## Build

@@ -23,6 +23,21 @@ static int clamp_i(int v, int lo, int hi) {
     return v;
 }
 
+const char* triada_ui_log_level_name(uint8_t level) {
+    switch(level) {
+    case 0:
+        return "off";
+    case 1:
+        return "error";
+    case 2:
+        return "warn";
+    case 4:
+        return "debug";
+    default:
+        return "info";
+    }
+}
+
 uint16_t ui_battery_color(const TriadaTheme* th, int pct) {
     if(pct > 50) return th->green;
     if(pct > 20) return th->yellow;
@@ -218,6 +233,7 @@ TriadaUi* triada_ui_create(const TriadaUiPlatform* platform, const TriadaSetting
     if(ui->settings.dim_sec < 10) ui->settings.dim_sec = 180;
     if(ui->settings.sleep_sec < 30) ui->settings.sleep_sec = 300;
     if(ui->settings.list_rows < 4 || ui->settings.list_rows > 8) ui->settings.list_rows = 7;
+    if(ui->settings.log_level > 4) ui->settings.log_level = 3;
     ui->th = triada_theme_by_name(ui->settings.theme);
     snprintf(ui->settings.theme, sizeof(ui->settings.theme), "%s", ui->th->name);
 

@@ -10,6 +10,12 @@
  *   - replay planner (level parity, >32767 us splits, pad, repeats)
  *   - replay lifecycle through fake ESP hooks (STX/SIDLE, hook args)
  *   - Flipper .sub parse + serialize round trips (Princeton + RAW)
+ *   - PWM frame builder (exact timings, masking, arg validation)
+ *   - OOK analyzer: build->analyze round trips (12/24/32 bits), jitter,
+ *     leading idle + merged frame gaps + trailing junk, inverted polarity,
+ *     garbage/empty/NULL inputs
+ *   - brute-force engine: start/step/stop key sequence via fake TX hooks,
+ *     counters, masking, repeats clamp, TX-failure handling
  */
 
 #include "triada_subghz.h"
@@ -143,6 +149,8 @@ static size_t g_tx_run_count = 0;
 static size_t g_tx_count_arg = 0;
 static uint8_t g_tx_first_arg = 0;
 static uint8_t g_tx_repeats_arg = 0;
+static uint16_t g_tx_last_durations[160]; /* last esp_tx_run payload */
+static size_t g_tx_last_len = 0;
 
 static bool t_rx_start(triada_subghz_t* dev) {
     (void)dev;
@@ -175,6 +183,9 @@ static bool t_tx_run(triada_subghz_t* dev, const uint16_t* durations_us, size_t 
     g_tx_count_arg = count;
     g_tx_first_arg = first_level;
     g_tx_repeats_arg = repeats;
+    /* capture the transmitted timings for frame-content assertions */
+    g_tx_last_len = (count <= 160u) ? count : 160u;
+    memcpy(g_tx_last_durations, durations_us, g_tx_last_len * sizeof(uint16_t));
     return true;
 }
 
@@ -876,7 +887,7 @@ static void test_raw_roundtrip(void) {
     inv.raw_count = 0u;
     CHECK_EQ_I(triada_subghz_sub_serialize(&inv, buf, sizeof(buf)), 0u);
     inv.raw = false;
-    strcpy(inv.protocol, "CAME");
+    strcpy(inv.protocol, "Kaseikyo");
     inv.bit = 12u;
     CHECK_EQ_I(triada_subghz_sub_serialize(&inv, buf, sizeof(buf)), 0u); /* unsupported */
     inv.frequency = 0u;
@@ -896,6 +907,761 @@ static void test_raw_roundtrip(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* PWM builder + analyzer + brute tests                                 */
+/* ------------------------------------------------------------------ */
+
+/* Deterministic pseudo-random generator for width jitter. */
+static uint32_t g_rng = 0x12345u;
+
+static uint32_t t_rand(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return g_rng;
+}
+
+/* Width jitter of +-pct percent (deterministic). */
+static uint32_t t_jitter(uint32_t v, int pct) {
+    if (pct <= 0) {
+        return v;
+    }
+    uint32_t span = v * (uint32_t)pct / 100u;
+    uint32_t r = t_rand() % (2u * span + 1u);
+    uint32_t out = v - span + r;
+    return (out < 1u) ? 1u : out;
+}
+
+/* Append one duration with on-air merging: two same-level neighbours
+ * combine into one duration (a capture has no edges without a level
+ * change), exactly like the CC1101/GDO0 stream the analyzer sees. */
+static size_t t_append(uint16_t* out, size_t cap, size_t n, uint8_t* last_level,
+                       uint8_t level, uint32_t dur_us, int jitter_pct) {
+    uint32_t j = t_jitter(dur_us, jitter_pct);
+    uint16_t dur = (j > 65535u) ? 65535u : (uint16_t)j;
+    if (n == 0u || *last_level != level) {
+        if (n >= cap) {
+            return n;
+        }
+        out[n] = dur;
+        *last_level = level;
+        return n + 1u;
+    }
+    uint32_t merged = (uint32_t)out[n - 1u] + dur;
+    out[n - 1u] = (merged > 65535u) ? 65535u : (uint16_t)merged;
+    return n;
+}
+
+/* Build a "captured" stream: optional leading idle LOW gap, then one PWM
+ * frame per key (inter-frame gaps merged like on air), then optionally a
+ * partial frame (trailing == 1) or non-pilot junk (trailing == 2). */
+static size_t t_build_stream(uint16_t* out, size_t cap, const uint32_t* keys, size_t nkeys,
+                             uint8_t bits, uint16_t te, int jitter_pct, uint16_t idle_us,
+                             int trailing) {
+    uint16_t frame[80];
+    size_t n = 0;
+    uint8_t last = 0;
+    if (idle_us != 0u) {
+        n = t_append(out, cap, n, &last, 0u, idle_us, jitter_pct);
+    }
+    for (size_t k = 0; k < nkeys; k++) {
+        size_t fn = triada_subghz_pwm_build(keys[k], bits, te, frame, 80u);
+        if (fn == 0u) {
+            return 0;
+        }
+        for (size_t j = 0; j < fn; j++) {
+            n = t_append(out, cap, n, &last, (uint8_t)(j & 1u), frame[j], jitter_pct);
+        }
+    }
+    if (trailing == 1 && nkeys > 0u) {
+        /* partial frame of another transmission: pilot + 3 bit pairs */
+        (void)triada_subghz_pwm_build(0x5A3C96u, 24u, te, frame, 80u);
+        for (size_t j = 0; j < 9u; j++) {
+            n = t_append(out, cap, n, &last, (uint8_t)(j & 1u), frame[j], jitter_pct);
+        }
+    } else if (trailing == 2) {
+        /* junk widths that look like neither pilot nor bit pulses */
+        n = t_append(out, cap, n, &last, 1u, (uint32_t)te * 5u, jitter_pct);
+        n = t_append(out, cap, n, &last, 0u, (uint32_t)te * 13u + 7u, jitter_pct);
+        n = t_append(out, cap, n, &last, 1u, (uint32_t)te + 77u, jitter_pct);
+        n = t_append(out, cap, n, &last, 0u, (uint32_t)te * 2u + 11u, jitter_pct);
+    }
+    return n;
+}
+
+/* Build an inverted-polarity capture: every frame level is flipped, so the
+ * pilot becomes LOW TE + HIGH 30*TE and bits 1 = LOW 3*TE + HIGH TE,
+ * 0 = LOW TE + HIGH 3*TE; the leading idle stays LOW (carrier off). */
+static size_t t_build_inverted(uint16_t* out, size_t cap, const uint32_t* keys, size_t nkeys,
+                               uint8_t bits, uint16_t te, uint16_t idle_us) {
+    uint16_t frame[80];
+    size_t n = 0;
+    uint8_t last = 0;
+    if (idle_us != 0u) {
+        n = t_append(out, cap, n, &last, 0u, idle_us, 0);
+    }
+    for (size_t k = 0; k < nkeys; k++) {
+        size_t fn = triada_subghz_pwm_build(keys[k], bits, te, frame, 80u);
+        if (fn == 0u) {
+            return 0;
+        }
+        for (size_t j = 0; j < fn; j++) {
+            n = t_append(out, cap, n, &last, (uint8_t)((j & 1u) ^ 1u), frame[j], 0);
+        }
+    }
+    return n;
+}
+
+static void test_pwm_build(void) {
+    uint16_t d[80];
+
+    /* 24-bit frame: exact timings, MSB-first */
+    CHECK_EQ_I(triada_subghz_pwm_build(0x95D5D4u, 24u, 400u, d, 80u), 51u);
+    CHECK_EQ_I(d[0], 9600u);  /* 24 * TE low gap */
+    CHECK_EQ_I(d[1], 400u);   /* pilot HIGH */
+    CHECK_EQ_I(d[2], 12000u); /* pilot LOW 30 * TE */
+    for (int b = 0; b < 24; b++) {
+        int one = (int)((0x95D5D4u >> (23 - b)) & 1u);
+        size_t off = 3u + (size_t)b * 2u;
+        if (one != 0) {
+            CHECK_EQ_I(d[off], 1200u);
+            CHECK_EQ_I(d[off + 1u], 400u);
+        } else {
+            CHECK_EQ_I(d[off], 400u);
+            CHECK_EQ_I(d[off + 1u], 1200u);
+        }
+    }
+
+    /* 32-bit all-ones frame */
+    CHECK_EQ_I(triada_subghz_pwm_build(0xFFFFFFFFu, 32u, 100u, d, 80u), 67u);
+    CHECK_EQ_I(d[0], 2400u);
+    CHECK_EQ_I(d[1], 100u);
+    CHECK_EQ_I(d[2], 3000u);
+    for (size_t i = 3u; i < 67u; i += 2u) {
+        CHECK_EQ_I(d[i], 300u);
+        CHECK_EQ_I(d[i + 1u], 100u);
+    }
+
+    /* key masked to the low 8 bits */
+    CHECK_EQ_I(triada_subghz_pwm_build(0x1FFu, 8u, 10u, d, 80u), 19u);
+    for (size_t i = 3u; i < 19u; i += 2u) { /* masked key = 0xFF: all ones */
+        CHECK_EQ_I(d[i], 30u);
+        CHECK_EQ_I(d[i + 1u], 10u);
+    }
+
+    /* 12-bit key with leading zeros */
+    CHECK_EQ_I(triada_subghz_pwm_build(0x04D2u, 12u, 200u, d, 80u), 27u);
+    for (int b = 0; b < 12; b++) {
+        int one = (int)((0x4D2u >> (11 - b)) & 1u);
+        size_t off = 3u + (size_t)b * 2u;
+        if (one != 0) {
+            CHECK_EQ_I(d[off], 600u);
+            CHECK_EQ_I(d[off + 1u], 200u);
+        } else {
+            CHECK_EQ_I(d[off], 200u);
+            CHECK_EQ_I(d[off + 1u], 600u);
+        }
+    }
+
+    /* bad args / cap */
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 24u, 400u, d, 50u), 0u);
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 24u, 400u, NULL, 80u), 0u);
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 0u, 400u, d, 80u), 0u);
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 33u, 400u, d, 80u), 0u);
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 24u, 0u, d, 80u), 0u);
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 24u, 2185u, d, 80u), 0u); /* 30*TE overflows */
+    CHECK_EQ_I(triada_subghz_pwm_build(1u, 24u, 2184u, d, 80u), 51u);
+    CHECK_EQ_I(d[2], 65520u); /* 30 * 2184 fits uint16_t */
+}
+
+static void test_analyze_roundtrip(void) {
+    uint16_t d[512];
+    triada_subghz_analysis_t a;
+
+    /* exact single frame */
+    size_t n = triada_subghz_pwm_build(0x95D5D4u, 24u, 400u, d, 512u);
+    triada_subghz_analysis_init(&a);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid);
+    CHECK(strcmp(a.protocol, "Princeton") == 0);
+    CHECK_EQ_I(a.key, 0x95D5D4u);
+    CHECK_EQ_I(a.bit_count, 24u);
+    CHECK_EQ_I(a.te_us, 400u);
+    CHECK_EQ_I(a.repeats, 1u);
+    CHECK_EQ_I(a.pulses, n);
+    CHECK_EQ_I(a.sync_ratio, 30u);
+    CHECK(!a.inverted);
+
+    /* same frame without the leading gap, starting at HIGH level */
+    CHECK(triada_subghz_analyze(d + 1, n - 1u, 1u, &a));
+    CHECK(a.valid && a.key == 0x95D5D4u && a.bit_count == 24u);
+    CHECK_EQ_I(a.repeats, 1u);
+    CHECK(!a.inverted);
+
+    /* 12-bit PWM with a leading-zero key -> not Princeton */
+    n = triada_subghz_pwm_build(0x04D2u, 12u, 250u, d, 512u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid);
+    CHECK(strcmp(a.protocol, "PWM") == 0);
+    CHECK_EQ_I(a.key, 0x04D2u);
+    CHECK_EQ_I(a.bit_count, 12u);
+    CHECK_EQ_I(a.te_us, 250u);
+    CHECK_EQ_I(a.repeats, 1u);
+
+    /* 32-bit frame */
+    n = triada_subghz_pwm_build(0xDEADBEEFu, 32u, 300u, d, 512u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid && strcmp(a.protocol, "PWM") == 0);
+    CHECK_EQ_I(a.key, 0xDEADBEEFu);
+    CHECK_EQ_I(a.bit_count, 32u);
+    CHECK_EQ_I(a.te_us, 300u);
+
+    /* three repeats with leading idle gap and a trailing partial frame */
+    uint32_t keys[3] = {0x95D5D4u, 0x95D5D4u, 0x95D5D4u};
+    n = t_build_stream(d, 512u, keys, 3u, 24u, 400u, 0, 18520u, 1);
+    CHECK(n > 0u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid && strcmp(a.protocol, "Princeton") == 0);
+    CHECK_EQ_I(a.key, 0x95D5D4u);
+    CHECK_EQ_I(a.bit_count, 24u);
+    CHECK_EQ_I(a.repeats, 3u);
+    CHECK_EQ_I(a.te_us, 400u);
+    CHECK_EQ_I(a.sync_ratio, 30u);
+    CHECK_EQ_I(a.pulses, n);
+
+    /* +-15% jitter, two repeats, non-pilot junk tail */
+    g_rng = 0x12345u;
+    n = t_build_stream(d, 512u, keys, 2u, 24u, 400u, 15, 9000u, 2);
+    CHECK(n > 0u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid && strcmp(a.protocol, "Princeton") == 0);
+    CHECK_EQ_I(a.key, 0x95D5D4u);
+    CHECK_EQ_I(a.bit_count, 24u);
+    CHECK_EQ_I(a.repeats, 2u);
+
+    /* 12-bit repeated frames keep working through merging */
+    uint32_t keys12[2] = {0x04D2u, 0x04D2u};
+    n = t_build_stream(d, 512u, keys12, 2u, 12u, 350u, 0, 12000u, 2);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid && strcmp(a.protocol, "PWM") == 0);
+    CHECK_EQ_I(a.key, 0x04D2u);
+    CHECK_EQ_I(a.bit_count, 12u);
+    CHECK_EQ_I(a.repeats, 2u);
+}
+
+static void test_analyze_inverted(void) {
+    uint16_t d[512];
+    triada_subghz_analysis_t a;
+
+    /* marks/spaces swapped: plain polarity finds nothing, the inverted
+     * decode recovers the key and flags inverted */
+    uint32_t keys[2] = {0x95D5D4u, 0x95D5D4u};
+    size_t n = t_build_inverted(d, 512u, keys, 2u, 24u, 400u, 12000u);
+    CHECK(n > 0u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid);
+    CHECK(a.inverted);
+    /* pilot ratio of the swapped frame is TE/TE, so not "Princeton" */
+    CHECK(strcmp(a.protocol, "PWM") == 0);
+    CHECK_EQ_I(a.key, 0x95D5D4u);
+    CHECK_EQ_I(a.bit_count, 24u);
+    CHECK_EQ_I(a.repeats, 2u);
+    CHECK_EQ_I(a.te_us, 400u);
+    CHECK_EQ_I(a.pulses, n);
+
+    /* single inverted frame ending on a plain HIGH pulse (with the leading
+     * idle LOW gap every real capture starts with) */
+    n = t_build_inverted(d, 512u, keys, 1u, 24u, 400u, 8000u);
+    CHECK(triada_subghz_analyze(d, n, 0u, &a));
+    CHECK(a.valid && a.inverted && a.key == 0x95D5D4u);
+    CHECK_EQ_I(a.repeats, 1u);
+}
+
+static void test_analyze_garbage(void) {
+    uint16_t d[64];
+    triada_subghz_analysis_t a;
+
+    triada_subghz_analysis_init(&a);
+    CHECK(!a.valid);
+    CHECK(strcmp(a.protocol, "Unknown") == 0);
+    CHECK_EQ_I(a.pulses, 0u);
+
+    /* NULL / empty / NULL out */
+    CHECK(!triada_subghz_analyze(NULL, 10u, 0u, &a));
+    CHECK(!a.valid && strcmp(a.protocol, "Unknown") == 0 && a.pulses == 0u);
+    CHECK(!triada_subghz_analyze(d, 0u, 0u, &a));
+    CHECK(!a.valid && a.pulses == 0u);
+    CHECK(!triada_subghz_analyze(NULL, 0u, 0u, NULL));
+    CHECK(!triada_subghz_analyze(d, 4u, 0u, NULL));
+    triada_subghz_analysis_init(NULL); /* must not crash */
+
+    /* random-ish garbage never decodes */
+    uint16_t g[] = {0u, 65535u, 1u, 0u, 7u, 3u, 60000u, 5u};
+    CHECK(!triada_subghz_analyze(g, 8u, 1u, &a));
+    CHECK(!a.valid && strcmp(a.protocol, "Unknown") == 0 && a.pulses == 8u);
+
+    /* single duration */
+    uint16_t one[] = {400u};
+    CHECK(!triada_subghz_analyze(one, 1u, 1u, &a));
+    CHECK(!a.valid && a.pulses == 1u);
+
+    /* all-zero durations */
+    uint16_t z[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+    CHECK(!triada_subghz_analyze(z, 6u, 0u, &a));
+    CHECK(!a.valid && a.pulses == 6u);
+
+    /* uniform alternating pulses: TE cluster exists but no pilot */
+    for (size_t i = 0; i < 40u; i++) {
+        d[i] = 500u;
+    }
+    CHECK(!triada_subghz_analyze(d, 40u, 0u, &a));
+    CHECK(!a.valid && a.pulses == 40u);
+
+    /* partial frame only: pilot + 3 pairs is below the minimum bit count */
+    (void)triada_subghz_pwm_build(0x95D5D4u, 24u, 400u, d, 64u);
+    CHECK(!triada_subghz_analyze(d, 9u, 0u, &a));
+    CHECK(!a.valid && strcmp(a.protocol, "Unknown") == 0 && a.pulses == 9u);
+
+    /* 65535-wide leading idle followed by nothing sensible */
+    d[0] = 65535u;
+    d[1] = 30000u;
+    CHECK(!triada_subghz_analyze(d, 2u, 0u, &a));
+    CHECK(!a.valid && a.pulses == 2u);
+}
+
+static void test_brute_engine(void) {
+    fake_t f;
+    triada_subghz_t dev;
+    uint16_t expect[80];
+
+    fake_setup(&f, &dev);
+    t_install_hooks(&dev);
+    f.status[0x35] = 0x13; /* MARCSTATE TX: replay succeeds */
+    /* apply a non-default preset to prove brute keeps it */
+    CHECK(triada_subghz_set_preset(&dev, TRIADA_SUBGHZ_PRESET_OOK_270_ASYNC));
+
+    triada_subghz_brute_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.freq_hz = 433920000u;
+    cfg.te_us = 400u;
+    cfg.bits = 24u;
+    cfg.start_key = 100u;
+    cfg.end_key = 103u;
+    cfg.repeats = 2u;
+
+    /* invalid configs / dev */
+    CHECK(!triada_subghz_brute_start(NULL, &cfg));
+    CHECK(!triada_subghz_brute_start(&dev, NULL));
+    cfg.bits = 0u;
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.bits = 33u;
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.bits = 24u;
+    cfg.te_us = 0u;
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.te_us = 4000u; /* 30 * 4000 > 65535 */
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.te_us = 400u;
+    cfg.end_key = 99u; /* masked end < masked start */
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.end_key = 103u;
+    cfg.freq_hz = 100000000u; /* out of tuning range */
+    CHECK(!triada_subghz_brute_start(&dev, &cfg));
+    cfg.freq_hz = 433920000u;
+    CHECK(!triada_subghz_brute_step(&dev)); /* engine not started */
+    CHECK(!triada_subghz_brute_running(&dev));
+    CHECK(!triada_subghz_brute_running(NULL));
+    CHECK_EQ_I(triada_subghz_brute_tried(NULL), 0u);
+    CHECK_EQ_I(triada_subghz_brute_total(NULL), 0u);
+    CHECK_EQ_I(triada_subghz_brute_current(NULL), 0u);
+
+    /* multi-key run: exact transmitted frames and counters */
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK(triada_subghz_brute_running(&dev));
+    CHECK_EQ_I(triada_subghz_brute_total(&dev), 4u);
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 0u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 100u);
+    CHECK_EQ_I(f.regs[0x0D], 0x10); /* 433.92 MHz applied */
+    CHECK_EQ_I(f.regs[0x0E], 0xB0);
+    CHECK_EQ_I(f.regs[0x0F], 0x71);
+    CHECK_EQ_I(f.regs[0x10], 0x67); /* Ook270 preset untouched */
+    for (uint32_t k = 100u; k <= 102u; k++) {
+        g_tx_last_len = 0;
+        CHECK(triada_subghz_brute_step(&dev));
+        CHECK(triada_subghz_brute_running(&dev));
+        CHECK_EQ_I(triada_subghz_brute_tried(&dev), k - 100u + 1u);
+        CHECK_EQ_I(triada_subghz_brute_current(&dev), k);
+        size_t en = triada_subghz_pwm_build(k, 24u, 400u, expect, 80u);
+        CHECK_EQ_I(g_tx_last_len, en);
+        CHECK_EQ_I(g_tx_first_arg, 0u); /* frames start at LOW */
+        CHECK_EQ_I(g_tx_repeats_arg, 2u);
+        CHECK(memcmp(g_tx_last_durations, expect, en * sizeof(uint16_t)) == 0);
+    }
+    /* final key: transmitted, but the step reports no remaining keys */
+    g_tx_last_len = 0;
+    CHECK(!triada_subghz_brute_step(&dev));
+    CHECK(!triada_subghz_brute_running(&dev));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 4u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 103u);
+    size_t en = triada_subghz_pwm_build(103u, 24u, 400u, expect, 80u);
+    CHECK_EQ_I(g_tx_last_len, en);
+    CHECK(memcmp(g_tx_last_durations, expect, en * sizeof(uint16_t)) == 0);
+    CHECK(!triada_subghz_brute_step(&dev)); /* engine stopped */
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 4u);
+
+    /* single-key range */
+    cfg.start_key = 0x123456u;
+    cfg.end_key = 0x123456u;
+    cfg.repeats = 1u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK_EQ_I(triada_subghz_brute_total(&dev), 1u);
+    CHECK(triada_subghz_brute_running(&dev));
+    CHECK(!triada_subghz_brute_step(&dev));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 1u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 0x123456u);
+    CHECK(!triada_subghz_brute_running(&dev));
+
+    /* repeats clamped into 1..10 */
+    cfg.start_key = 5u;
+    cfg.end_key = 5u;
+    cfg.repeats = 0u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    (void)triada_subghz_brute_step(&dev);
+    CHECK_EQ_I(g_tx_repeats_arg, 1u);
+    cfg.repeats = 50u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    (void)triada_subghz_brute_step(&dev);
+    CHECK_EQ_I(g_tx_repeats_arg, 10u);
+
+    /* key masking across the whole 8-bit range */
+    cfg.bits = 8u;
+    cfg.start_key = 0x1F0u;
+    cfg.end_key = 0x1FFu;
+    cfg.repeats = 1u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK_EQ_I(triada_subghz_brute_total(&dev), 16u);
+    for (int i = 0; i < 15; i++) {
+        CHECK(triada_subghz_brute_step(&dev));
+    }
+    CHECK(!triada_subghz_brute_step(&dev));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 16u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 0xFFu); /* masked */
+    en = triada_subghz_pwm_build(0xFFu, 8u, 400u, expect, 80u);
+    CHECK_EQ_I(g_tx_last_len, en);
+    CHECK(memcmp(g_tx_last_durations, expect, en * sizeof(uint16_t)) == 0);
+
+    /* 32-bit full range: total capped at the uint32 maximum */
+    cfg.bits = 32u;
+    cfg.start_key = 0u;
+    cfg.end_key = 0xFFFFFFFFu;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK_EQ_I(triada_subghz_brute_total(&dev), 0xFFFFFFFFu);
+    triada_subghz_brute_stop(&dev);
+
+    /* stop mid-run keeps counters readable; restart resets them */
+    cfg.bits = 24u;
+    cfg.start_key = 0u;
+    cfg.end_key = 9u;
+    cfg.repeats = 1u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    for (int i = 0; i < 3; i++) {
+        CHECK(triada_subghz_brute_step(&dev));
+    }
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 3u);
+    triada_subghz_brute_stop(&dev);
+    CHECK(!triada_subghz_brute_running(&dev));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 3u);
+    CHECK(!triada_subghz_brute_step(&dev)); /* stopped engine refuses steps */
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 0u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 0u);
+    CHECK_EQ_I(triada_subghz_brute_total(&dev), 10u);
+    triada_subghz_brute_stop(&dev);
+    triada_subghz_brute_stop(&dev); /* double stop is safe */
+    triada_subghz_brute_stop(NULL); /* NULL is safe */
+
+    /* radio never reaches TX: keys keep advancing but nothing counts */
+    f.status[0x35] = 0x01;
+    cfg.start_key = 20u;
+    cfg.end_key = 22u;
+    CHECK(triada_subghz_brute_start(&dev, &cfg));
+    CHECK(triada_subghz_brute_step(&dev)); /* attempted, TX failed */
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 0u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 20u);
+    CHECK(triada_subghz_brute_step(&dev));
+    CHECK(!triada_subghz_brute_step(&dev)); /* end key reached */
+    CHECK(!triada_subghz_brute_running(&dev));
+    CHECK_EQ_I(triada_subghz_brute_tried(&dev), 0u);
+    CHECK_EQ_I(triada_subghz_brute_current(&dev), 20u);
+    f.status[0x35] = 0x13;
+}
+
+/* ------------------------------------------------------------------ */
+/* Static protocol pack: CAME / Nice FLO / GateTX / Linear              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint16_t d[2048];
+    size_t n;
+    uint8_t first_level;
+    uint8_t last_level;
+    bool has;
+} t_stream_t;
+
+/* Append one frame (built in replay convention: index 0 = LOW) to an on-air
+ * stream, merging adjacent same-level durations like a real capture does. */
+static void t_stream_append(t_stream_t* s, const uint16_t* frame, size_t fn) {
+    for (size_t i = 0; i < fn; i++) {
+        uint8_t lvl = (uint8_t)(i & 1u);
+        if (!s->has) {
+            s->has = true;
+            s->first_level = lvl;
+            s->last_level = lvl;
+            s->d[s->n++] = frame[i];
+        } else if (lvl == s->last_level) {
+            uint32_t sum = (uint32_t)s->d[s->n - 1u] + frame[i];
+            s->d[s->n - 1u] = (uint16_t)(sum > 65535u ? 65535u : sum);
+        } else {
+            s->d[s->n++] = frame[i];
+            s->last_level = lvl;
+        }
+    }
+}
+
+/* Deterministic +-pct jitter (alternating sign) on a duration list copy. */
+static void t_pack_jitter(uint16_t* dst, const uint16_t* src, size_t n, uint32_t pct) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = src[i];
+        uint32_t delta = v * pct / 100u;
+        if ((i & 1u) != 0u) {
+            v = (v > delta) ? v - delta : 1u;
+        } else {
+            v = (v + delta > 65535u) ? 65535u : v + delta;
+        }
+        dst[i] = (uint16_t)v;
+    }
+}
+
+static size_t t_build_named(triada_subghz_signal_t* sig, const char* proto, uint32_t key,
+                            uint8_t bits, uint16_t* out, size_t cap) {
+    triada_subghz_signal_init(sig);
+    strcpy(sig->protocol, proto);
+    sig->key = key;
+    sig->bit = bits;
+    sig->frequency = 433920000u;
+    sig->raw = false;
+    return triada_subghz_signal_build(sig, out, cap);
+}
+
+static void test_protocol_pack(void) {
+    uint16_t frame[160];
+    t_stream_t st;
+    triada_subghz_analysis_t an;
+    triada_subghz_signal_t sig;
+
+    /* --- exact frame layouts (Flipper timings) --- */
+    size_t n = t_build_named(&sig, "CAME", 0xABCu, 12u, frame, 160u);
+    CHECK_EQ_I(n, 26u); /* 2 + 2*12 */
+    CHECK_EQ_I(frame[0], 15040u); /* 47 * 320 */
+    CHECK_EQ_I(frame[1], 320u);
+    CHECK_EQ_I(frame[2], 640u); /* bit 1 (1010...): LOW long */
+    CHECK_EQ_I(frame[3], 320u); /* HIGH short */
+
+    n = t_build_named(&sig, "CAME", 0xABCDEFu, 24u, frame, 160u);
+    CHECK_EQ_I(n, 50u);
+    CHECK_EQ_I(frame[0], 24320u); /* 76 * 320 */
+    CHECK_EQ_I(frame[1], 320u);
+
+    n = t_build_named(&sig, "Nice FLO", 0x123u, 12u, frame, 160u);
+    CHECK_EQ_I(n, 26u);
+    CHECK_EQ_I(frame[0], 25200u); /* 36 * 700 */
+    CHECK_EQ_I(frame[1], 700u);
+
+    n = t_build_named(&sig, "GateTX", 0x1A2B3Cu, 24u, frame, 160u);
+    CHECK_EQ_I(n, 50u);
+    CHECK_EQ_I(frame[0], 17150u); /* 49 * 350 */
+    CHECK_EQ_I(frame[1], 700u);   /* start bit = 2*TE */
+
+    n = t_build_named(&sig, "Linear", 0x2AAu, 10u, frame, 160u);
+    CHECK_EQ_I(n, 21u);
+    CHECK_EQ_I(frame[0], 1u);     /* LOW prefix */
+    CHECK_EQ_I(frame[1], 1500u);  /* bit 9 = 1 -> HIGH long */
+    CHECK_EQ_I(frame[2], 500u);
+    CHECK_EQ_I(frame[19], 500u);   /* bit 0 = 0 -> HIGH short */
+    CHECK_EQ_I(frame[20], 22000u); /* 44 * 500 gap for bit 0 */
+
+    /* --- analyze: 3 repeated frames with leading idle LOW --- */
+    static const struct {
+        const char* proto;
+        uint32_t key;
+        uint8_t bits;
+        uint16_t te;
+        bool linear;
+    } cases[] = {
+        {"CAME", 0xABCu, 12u, 320u, false},
+        {"CAME", 0xABCDEFu, 24u, 320u, false},
+        {"CAME", 0x000u, 12u, 320u, false},
+        {"Nice FLO", 0x345u, 12u, 700u, false},
+        {"Nice FLO", 0x9ABCDEu, 24u, 700u, false},
+        {"GateTX", 0x1A2B3Cu, 24u, 350u, false},
+        {"GateTX", 0x000000u, 24u, 350u, false},
+        {"Linear", 0x2AAu, 10u, 500u, true},
+        {"Linear", 0x155u, 10u, 500u, true},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        n = t_build_named(&sig, cases[c].proto, cases[c].key, cases[c].bits, frame, 160u);
+        CHECK(n > 0u);
+        memset(&st, 0, sizeof(st));
+        uint16_t idle = 30000u;
+        t_stream_append(&st, &idle, 1u); /* leading idle, level 0 -> adjust below */
+        st.first_level = 0u;
+        st.d[0] = idle;
+        st.last_level = 0u;
+        for (int r = 0; r < 3; r++) {
+            t_stream_append(&st, frame, n);
+        }
+        triada_subghz_analyze(st.d, st.n, st.first_level, &an);
+        CHECK(an.valid);
+        CHECK(strcmp(an.protocol, cases[c].proto) == 0);
+        CHECK_EQ_I(an.key, cases[c].key);
+        CHECK_EQ_I(an.bit_count, cases[c].bits);
+        CHECK_EQ_I(an.repeats, 3u);
+        CHECK(an.te_us >= cases[c].te * 95u / 100u && an.te_us <= cases[c].te * 105u / 100u);
+        CHECK(!an.inverted);
+
+        /* jittered copy (+-10%) still decodes to the same key/protocol */
+        uint16_t jit[2048];
+        t_pack_jitter(jit, st.d, st.n, 10u);
+        triada_subghz_analysis_init(&an);
+        CHECK(triada_subghz_analyze(jit, st.n, st.first_level, &an));
+        CHECK(strcmp(an.protocol, cases[c].proto) == 0);
+        CHECK_EQ_I(an.key, cases[c].key);
+        CHECK_EQ_I(an.bit_count, cases[c].bits);
+
+        /* single frame (merged header + trailing partial junk) still decodes */
+        memset(&st, 0, sizeof(st));
+        t_stream_append(&st, &idle, 1u);
+        st.first_level = 0u;
+        st.d[0] = 50000u; /* RX started long before the frame */
+        st.last_level = 0u;
+        t_stream_append(&st, frame, n);
+        uint16_t junk[2] = {170u, 900u};
+        if (!cases[c].linear) {
+            t_stream_append(&st, junk, 2u);
+        }
+        triada_subghz_analysis_init(&an);
+        CHECK(triada_subghz_analyze(st.d, st.n, st.first_level, &an));
+        CHECK(strcmp(an.protocol, cases[c].proto) == 0);
+        CHECK_EQ_I(an.key, cases[c].key);
+        CHECK_EQ_I(an.bit_count, cases[c].bits);
+    }
+
+    /* --- .sub parse / serialize round-trips --- */
+    static const struct {
+        const char* text;
+        const char* proto;
+        uint32_t key;
+        uint8_t bits;
+        uint16_t te;
+        const char* key_line;
+        bool has_te_line;
+    } files[] = {
+        {"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
+         "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: CAME\nBit: 12\n"
+         "Key: 00 00 00 00 00 00 0A BC\n",
+         "CAME", 0xABCu, 12u, 320u, "Key: 00 00 00 00 00 00 0A BC", false},
+        {"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
+         "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: CAME\nBit: 24\n"
+         "Key: 00 00 00 00 00 AB CD EF\n",
+         "CAME", 0xABCDEFu, 24u, 320u, "Key: 00 00 00 00 00 AB CD EF", false},
+        {"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
+         "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: Nice FLO\nBit: 12\n"
+         "Key: 00 00 00 00 00 00 05 A3\n",
+         "Nice FLO", 0x5A3u, 12u, 700u, "Key: 00 00 00 00 00 00 05 A3", false},
+        {"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 315000000\n"
+         "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: GateTX\nBit: 24\n"
+         "Key: 00 00 00 00 00 1A 2B 3C\n",
+         "GateTX", 0x1A2B3Cu, 24u, 350u, "Key: 00 00 00 00 00 1A 2B 3C", false},
+        {"Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n"
+         "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: Linear\nBit: 10\n"
+         "Key: 00 00 00 00 00 00 02 AA\n",
+         "Linear", 0x2AAu, 10u, 500u, "Key: 00 00 00 00 00 00 02 AA", false},
+    };
+    for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+        triada_subghz_signal_t p;
+        triada_subghz_signal_init(&p);
+        CHECK(triada_subghz_sub_parse(files[f].text, strlen(files[f].text), &p));
+        CHECK(!p.raw);
+        CHECK(strcmp(p.protocol, files[f].proto) == 0);
+        CHECK_EQ_I(p.key, files[f].key);
+        CHECK_EQ_I(p.bit, files[f].bits);
+        CHECK_EQ_I(p.te, files[f].te);
+
+        char out[512];
+        size_t w = triada_subghz_sub_serialize(&p, out, sizeof(out));
+        CHECK(w > 0u);
+        if (w > 0u) {
+            CHECK(strstr(out, files[f].proto) != NULL);
+            CHECK(strstr(out, files[f].key_line) != NULL);
+            CHECK((strstr(out, "TE:") != NULL) == files[f].has_te_line);
+            triada_subghz_signal_t p2;
+            triada_subghz_signal_init(&p2);
+            CHECK(triada_subghz_sub_parse(out, w, &p2));
+            CHECK(strcmp(p2.protocol, files[f].proto) == 0);
+            CHECK_EQ_I(p2.key, files[f].key);
+            CHECK_EQ_I(p2.bit, files[f].bits);
+            CHECK_EQ_I(p2.te, files[f].te);
+            /* built frame of the reparsed signal equals the built frame of p */
+            uint16_t a[160], b[160];
+            size_t na = triada_subghz_signal_build(&p, a, 160u);
+            size_t nb = triada_subghz_signal_build(&p2, b, 160u);
+            CHECK_EQ_I(na, nb);
+            CHECK(na > 0u && memcmp(a, b, na * sizeof(uint16_t)) == 0);
+            triada_subghz_signal_free(&p2);
+        }
+        triada_subghz_signal_free(&p);
+    }
+
+    /* invalid bit counts for known protocols are rejected on parse */
+    const char* bad_came = "Frequency: 433920000\nProtocol: CAME\nBit: 13\nKey: 00 00 00 00 00 00 00 01\n";
+    const char* bad_gate = "Frequency: 433920000\nProtocol: GateTX\nBit: 12\nKey: 00 00 00 00 00 00 00 01\n";
+    const char* bad_lin = "Frequency: 433920000\nProtocol: Linear\nBit: 12\nKey: 00 00 00 00 00 00 00 01\n";
+    const char* bad_nice = "Frequency: 433920000\nProtocol: Nice FLO\nBit: 30\nKey: 00 00 00 00 00 00 00 01\n";
+    triada_subghz_signal_init(&sig);
+    CHECK(!triada_subghz_sub_parse(bad_came, strlen(bad_came), &sig));
+    CHECK(!triada_subghz_sub_parse(bad_gate, strlen(bad_gate), &sig));
+    CHECK(!triada_subghz_sub_parse(bad_lin, strlen(bad_lin), &sig));
+    CHECK(!triada_subghz_sub_parse(bad_nice, strlen(bad_nice), &sig));
+
+    /* signal_build: RAW copy, first_level=1 prefix, unsupported protocol */
+    triada_subghz_signal_init(&sig);
+    sig.raw = true;
+    uint16_t raw_in[3] = {100u, 200u, 300u};
+    sig.raw_data = raw_in;
+    sig.raw_count = 3u;
+    sig.raw_first_level = 0u;
+    uint16_t out[8];
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, out, 8u), 3u);
+    CHECK_EQ_I(out[0], 100u);
+    sig.raw_first_level = 1u;
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, out, 8u), 4u);
+    CHECK_EQ_I(out[0], 1u);
+    CHECK_EQ_I(out[1], 100u);
+    sig.raw_first_level = 0u;
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, out, 2u), 0u); /* cap too small */
+    sig.raw_data = NULL;
+    sig.raw_count = 0u;
+
+    triada_subghz_signal_init(&sig);
+    strcpy(sig.protocol, "Kaseikyo");
+    sig.bit = 48u;
+    sig.key = 1u;
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, out, 8u), 0u);
+    strcpy(sig.protocol, "Princeton");
+    sig.bit = 24u;
+    sig.te = 390u;
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, out, 8u), 0u); /* cap too small */
+    CHECK_EQ_I(triada_subghz_signal_build(&sig, frame, 160u), 51u); /* 1 + 48 + 2 */
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     test_probe_version();
@@ -909,6 +1675,12 @@ int main(void) {
     test_replay_lifecycle();
     test_princeton_roundtrip();
     test_raw_roundtrip();
+    test_pwm_build();
+    test_analyze_roundtrip();
+    test_analyze_inverted();
+    test_analyze_garbage();
+    test_brute_engine();
+    test_protocol_pack();
 
     printf("triada_subghz core tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

@@ -278,6 +278,94 @@ size_t triada_subghz_replay_plan(const uint16_t* durations_us, size_t count,
                                  triada_subghz_pulse_t* out, size_t max);
 
 /* ------------------------------------------------------------------ */
+/* OOK signal analyzer                                                  */
+/* ------------------------------------------------------------------ */
+
+/* Result of triada_subghz_analyze(): a decoded frame from a captured OOK
+ * mark/space duration list. Recognised protocols: "Princeton" (24-bit PWM
+ * with ~30*TE pilot), "CAME" (12/24-bit), "Nice FLO" (12..24-bit), "GateTX"
+ * (24-bit), "Linear" (10-bit), generic "PWM" or "Unknown". */
+typedef struct {
+    bool valid;          /* at least a plausible frame was decoded */
+    char protocol[16];   /* protocol name, "PWM" or "Unknown" */
+    uint32_t key;        /* decoded bits, MSB-first, in low bit_count bits */
+    uint8_t bit_count;   /* decoded bits (e.g. 24 for Princeton) */
+    uint16_t te_us;      /* estimated base pulse width, us */
+    uint8_t repeats;     /* detected frame repeats (>= 1) */
+    uint16_t pulses;     /* durations analyzed */
+    uint8_t sync_ratio;  /* pilot low/high ratio (e.g. 30) */
+    bool inverted;       /* bits decoded with inverted PWM polarity */
+} triada_subghz_analysis_t;
+
+/* Reset an analysis result: valid = false, protocol "Unknown", all
+ * counters 0. Safe on NULL. */
+void triada_subghz_analysis_init(triada_subghz_analysis_t* out);
+
+/* Analyze a captured duration list (same convention as record/replay:
+ * element i has level first_level XOR (i & 1), 0 = low = carrier off).
+ * Recognizes the PWM format emitted by triada_subghz_pwm_build(): pilot
+ * HIGH 1*TE + LOW 30*TE, bits MSB-first (1 = HIGH 3*TE + LOW 1*TE,
+ * 0 = HIGH 1*TE + LOW 3*TE). Tolerates ~25% width jitter, a leading idle
+ * LOW gap, inter-frame gaps merged into the preceding pulse (as on air)
+ * and trailing junk or a partial frame. Repeated identical frames are
+ * counted in repeats. If the plain polarity does not decode, the inverted
+ * polarity (bit meaning swapped, marks/spaces exchanged) is tried and
+ * reported with inverted = true. bit_count 24 with a pilot ratio near 30
+ * is reported as "Princeton", any other decodable frame as "PWM";
+ * nothing decodable leaves valid = false and protocol "Unknown" (pulses
+ * is still filled with the number of durations analyzed). Returns
+ * out->valid. Never reads out of bounds; NULL/empty input fails cleanly. */
+bool triada_subghz_analyze(const uint16_t* durations_us, size_t count, uint8_t first_level,
+                           triada_subghz_analysis_t* out);
+
+/* ------------------------------------------------------------------ */
+/* PWM frame builder + key brute force                                  */
+/* ------------------------------------------------------------------ */
+
+/* Build one PWM frame starting at LOW: [low gap 24*TE][high TE]
+ * [low 30*TE] + bits MSB-first (1 -> high 3TE + low TE, 0 -> high TE +
+ * low 3TE). Returns the durations written (3 + 2*bits), 0 on bad args
+ * (bits must be 1..32, te > 0 with 30*te <= 65535 so every duration fits
+ * uint16_t) or when cap is too small. The key is masked to the low
+ * `bits` bits. */
+size_t triada_subghz_pwm_build(uint32_t key, uint8_t bits, uint16_t te, uint16_t* out,
+                               size_t cap);
+
+/* Brute-force configuration for triada_subghz_brute_start(). */
+typedef struct {
+    uint32_t freq_hz;    /* e.g. 433920000 */
+    uint16_t te_us;      /* base pulse, e.g. 400 */
+    uint8_t bits;        /* 1..32 (e.g. 24) */
+    uint32_t start_key;  /* first key */
+    uint32_t end_key;    /* last key (inclusive) */
+    uint8_t repeats;     /* repeats per key (clamped 1..10) */
+} triada_subghz_brute_cfg_t;
+
+/* Start (or restart) the key brute-force engine: validates cfg (bits
+ * 1..32, te > 0 with 30*te <= 65535, masked start_key <= masked end_key),
+ * applies freq_hz via triada_subghz_set_frequency() (the active preset is
+ * kept) and arms the single global engine instance. Keys are masked to
+ * the low `bits` bits. Returns false on invalid cfg/dev. */
+bool triada_subghz_brute_start(triada_subghz_t* dev, const triada_subghz_brute_cfg_t* cfg);
+
+/* Build the frame for the current key with triada_subghz_pwm_build() and
+ * transmit it via triada_subghz_replay() (cfg repeats; blocks for the
+ * airtime, ~10-30 ms - call from a UI loop). Returns true while keys
+ * remain; the step that transmits end_key returns false and stops the
+ * engine. tried/current only advance on successful transmission. */
+bool triada_subghz_brute_step(triada_subghz_t* dev);
+
+/* Stop the engine. Counters stay readable until the next start; a start
+ * resets them. Safe on NULL dev / double stop. */
+void triada_subghz_brute_stop(triada_subghz_t* dev);
+
+/* Engine state queries (all safe on NULL dev). */
+bool triada_subghz_brute_running(const triada_subghz_t* dev);
+uint32_t triada_subghz_brute_tried(const triada_subghz_t* dev);   /* frames sent */
+uint32_t triada_subghz_brute_total(const triada_subghz_t* dev);   /* end-start+1, capped */
+uint32_t triada_subghz_brute_current(const triada_subghz_t* dev); /* last key sent */
+
+/* ------------------------------------------------------------------ */
 /* Flipper .sub files                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -310,6 +398,14 @@ bool triada_subghz_sub_parse(const char* text, size_t len, triada_subghz_signal_
  * cap = 0 to obtain the required size. Only "Princeton" and "RAW" signals
  * are accepted. */
 size_t triada_subghz_sub_serialize(const triada_subghz_signal_t* sig, char* out, size_t cap);
+
+/* Build one full on-air frame for a parsed signal (Princeton, CAME, Nice FLO,
+ * GateTX, Linear) or copy RAW timings, in the replay convention: durations in
+ * us, index 0 is LOW level, strictly alternating. RAW lists that started at
+ * HIGH get a 1 us LOW prefix so the original first HIGH stays on an odd index.
+ * Returns the number of durations written, or 0 on unsupported protocol /
+ * bad arguments / cap too small. */
+size_t triada_subghz_signal_build(const triada_subghz_signal_t* sig, uint16_t* out_us, size_t cap);
 
 /* ------------------------------------------------------------------ */
 /* ESP-IDF glue (src/triada_subghz_esp.c; not compiled in host tests)   */

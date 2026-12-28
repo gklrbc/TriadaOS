@@ -270,6 +270,7 @@ void triada_board_settings_defaults(TriadaSettings* s) {
     s->dim_sec = 180;
     s->sleep_sec = 300;
     s->list_rows = 7;
+    s->log_level = 3;
     snprintf(s->theme, sizeof(s->theme), "dark-blue");
 }
 
@@ -307,6 +308,8 @@ void triada_board_settings_load(TriadaSettings* s) {
             s->list_rows = (uint8_t)clamp_u32((uint32_t)n, 4, 8);
         } else if(strcmp(key, "theme") == 0) {
             snprintf(s->theme, sizeof(s->theme), "%.15s", val);
+        } else if(strcmp(key, "log_level") == 0) {
+            s->log_level = (uint8_t)clamp_u32((uint32_t)n, 0, 4);
         }
     }
     fclose(f);
@@ -326,6 +329,7 @@ void triada_board_settings_save(const TriadaSettings* s) {
     fprintf(f, "dim_sec=%u\n", (unsigned)s->dim_sec);
     fprintf(f, "sleep_sec=%u\n", (unsigned)s->sleep_sec);
     fprintf(f, "list_rows=%u\n", (unsigned)s->list_rows);
+    fprintf(f, "log_level=%u\n", (unsigned)s->log_level);
     fclose(f);
 }
 
@@ -436,6 +440,10 @@ void board_enter_deep_sleep(void) {
     gpio_deep_sleep_hold_dis();
 
     esp_deep_sleep_start();
+}
+
+void triada_board_sleep_now(void) {
+    board_enter_deep_sleep();
 }
 
 bool triada_board_idle_tick(const TriadaSettings* s) {

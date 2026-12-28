@@ -13,6 +13,7 @@
 #include "triada_subghz.h"
 
 #define SG_SPEC_POINTS 64
+#define SG_DIR "/sdcard/subghz"
 #define SG_REC_MAX 512
 #define SG_SUB_MAX_FILES 32
 #define SG_SUB_FILE_MAX 65536
@@ -75,67 +76,52 @@ static uint32_t sg_band_freq(triada_subghz_band_t band) {
 /* Replay helpers                                                            */
 /* ------------------------------------------------------------------------- */
 
-/* Replay a parsed or RAW .sub signal. RAW lists whose first level is high are
- * prefixed with a 1 us low so the HIGH level lands on an odd index (the
- * replay list always starts at LOW). Princeton key files are synthesized as
- * Flipper's PT2262 PWM: pilot (high TE, low 30*TE) + 24 MSB-first bits
- * (1 = high 3TE/low TE, 0 = high TE/low 3TE). */
+/* Replay a parsed or RAW signal. RAW lists whose first level is high get a
+ * 1 us LOW prefix (the replay list always starts at LOW); static protocols
+ * (Princeton, CAME, Nice FLO, GateTX, Linear) are turned into one on-air
+ * frame by triada_subghz_signal_build() and repeated `repeats` times. */
 static bool sg_replay_signal(triada_subghz_signal_t* sig, uint8_t repeats) {
     if(!sig || repeats == 0) return false;
-    if(sig->raw && sig->raw_data && sig->raw_count > 0) {
-        uint32_t freq = sig->frequency ? sig->frequency : 433920000u;
-        if(sig->raw_first_level == 1) {
-            uint16_t* tmp = (uint16_t*)malloc((sig->raw_count + 1) * sizeof(uint16_t));
-            if(!tmp) return false;
-            tmp[0] = 1;
-            memcpy(tmp + 1, sig->raw_data, sig->raw_count * sizeof(uint16_t));
-            bool ok = triada_subghz_replay(&s_dev, tmp, sig->raw_count + 1, freq, repeats);
-            free(tmp);
-            return ok;
+    uint32_t freq = sig->frequency ? sig->frequency : sg_band_freq(s_band);
+    if(sig->raw) {
+        if(!sig->raw_data || sig->raw_count == 0) return false;
+        if(sig->raw_first_level == 0) {
+            return triada_subghz_replay(&s_dev, sig->raw_data, sig->raw_count, freq, repeats);
         }
-        return triada_subghz_replay(&s_dev, sig->raw_data, sig->raw_count, freq, repeats);
-    }
-    if(strcmp(sig->protocol, "Princeton") == 0) {
-        uint32_t te = sig->te ? sig->te : 400u;
-        if(te < 100u) te = 100u;
-        uint32_t freq = sig->frequency ? sig->frequency : 433920000u;
-        uint8_t bits = sig->bit ? sig->bit : 24u;
-        if(bits > 24u) bits = 24u;
-        size_t n = 3u + 2u * (size_t)bits;
-        uint16_t* d = (uint16_t*)malloc(n * sizeof(uint16_t));
-        if(!d) return false;
-        size_t k = 0;
-        d[k++] = (uint16_t)(24u * te > 65535u ? 65535u : 24u * te); /* low gap */
-        d[k++] = (uint16_t)te;                                       /* pilot high */
-        d[k++] = (uint16_t)(30u * te > 65535u ? 65535u : 30u * te);  /* pilot low */
-        for(int i = (int)bits - 1; i >= 0; i--) {
-            bool one = ((sig->key >> i) & 1u) != 0;
-            if(one) {
-                d[k++] = (uint16_t)(3u * te);
-                d[k++] = (uint16_t)te;
-            } else {
-                d[k++] = (uint16_t)te;
-                d[k++] = (uint16_t)(3u * te);
-            }
-        }
-        /* The list already starts and ends at LOW and alternates strictly. */
-        bool ok = triada_subghz_replay(&s_dev, d, n, freq, repeats);
-        free(d);
+        uint16_t* tmp = (uint16_t*)malloc((sig->raw_count + 1) * sizeof(uint16_t));
+        if(!tmp) return false;
+        tmp[0] = 1;
+        memcpy(tmp + 1, sig->raw_data, sig->raw_count * sizeof(uint16_t));
+        bool ok = triada_subghz_replay(&s_dev, tmp, sig->raw_count + 1, freq, repeats);
+        free(tmp);
         return ok;
     }
-    return false;
+    uint16_t frame[96];
+    size_t n = triada_subghz_signal_build(sig, frame, 96);
+    if(n == 0) return false;
+    return triada_subghz_replay(&s_dev, frame, n, freq, repeats);
 }
 
 /* ------------------------------------------------------------------------- */
 /* Root menu                                                                 */
 /* ------------------------------------------------------------------------- */
 
-enum { SG_ITEM_SPECTRUM = 0, SG_ITEM_READ, SG_ITEM_FILES, SG_ITEM_DIAG, SG_ITEM_COUNT };
+enum {
+    SG_ITEM_SPECTRUM = 0,
+    SG_ITEM_READ,
+    SG_ITEM_ANALYZER,
+    SG_ITEM_BRUTE,
+    SG_ITEM_FILES,
+    SG_ITEM_DIAG,
+    SG_ITEM_COUNT
+};
 
 static TriadaList s_menu_list;
 
 static TriadaScreen* sg_spectrum_screen(void);
 static TriadaScreen* sg_read_screen(void);
+static TriadaScreen* sg_analyzer_screen(void);
+static TriadaScreen* sg_brute_screen(void);
 static TriadaScreen* sg_files_screen(void);
 static TriadaScreen* sg_diag_screen(void);
 
@@ -167,6 +153,12 @@ static bool sg_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         case SG_ITEM_READ:
             ui_push(ui, sg_read_screen(), +1);
             break;
+        case SG_ITEM_ANALYZER:
+            ui_push(ui, sg_analyzer_screen(), +1);
+            break;
+        case SG_ITEM_BRUTE:
+            ui_push(ui, sg_brute_screen(), +1);
+            break;
         case SG_ITEM_FILES:
             ui_push(ui, sg_files_screen(), +1);
             break;
@@ -197,6 +189,14 @@ static void sg_menu_row(
         break;
     case SG_ITEM_READ:
         snprintf(label, label_cap, "Read / replay");
+        value[0] = '\0';
+        break;
+    case SG_ITEM_ANALYZER:
+        snprintf(label, label_cap, "Analyzer");
+        value[0] = '\0';
+        break;
+    case SG_ITEM_BRUTE:
+        snprintf(label, label_cap, "Brute force PWM");
         value[0] = '\0';
         break;
     case SG_ITEM_FILES:
@@ -384,8 +384,11 @@ enum {
     SG_READ_SIGNAL,
     SG_READ_REPEATS,
     SG_READ_REPLAY,
+    SG_READ_SAVE,
     SG_READ_COUNT,
 };
+
+static bool sg_ends_sub(const char* s);
 
 static TriadaList s_read_list;
 static triada_subghz_signal_t s_cur; /* current signal: captured or loaded .sub */
@@ -397,6 +400,56 @@ static bool s_rec_ovf;
 static uint32_t s_rec_poll_ms;
 static uint32_t s_rec_ui_ms;
 static uint32_t s_rec_freq;
+static uint32_t s_custom_freq_hz; /* 0 = band default */
+
+static uint32_t sg_effective_freq(void) {
+    return s_custom_freq_hz ? s_custom_freq_hz : sg_band_freq(s_band);
+}
+
+static void sg_freq_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    double mhz = 0.0;
+    double scale = 0.1;
+    bool dot = false;
+    bool any = false;
+    for(const char* p = text; p && *p; p++) {
+        char c = *p;
+        if(c == '.' && !dot) {
+            dot = true;
+            continue;
+        }
+        if(c < '0' || c > '9') continue;
+        any = true;
+        if(!dot) {
+            mhz = mhz * 10.0 + (double)(c - '0');
+        } else {
+            mhz += (double)(c - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    if(!any || mhz < 290.0 || mhz > 930.0) {
+        s_custom_freq_hz = 0;
+        if(ui) {
+            triada_ui_toast(ui, "Using band default");
+            ui->dirty = true;
+        }
+        return;
+    }
+    s_custom_freq_hz = (uint32_t)(mhz * 1000000.0 + 0.5);
+    if(ui) {
+        char msg[40];
+        snprintf(msg, sizeof(msg), "Freq %.3f MHz", (double)s_custom_freq_hz / 1000000.0);
+        triada_ui_toast(ui, msg);
+        ui->dirty = true;
+    }
+}
+
+static void sg_freq_edit(TriadaUi* ui) {
+    uint32_t cur = sg_effective_freq();
+    char initial[16];
+    snprintf(initial, sizeof(initial), "%.3f", (double)cur / 1000000.0);
+    ui_text_input(ui, "Frequency (MHz)", initial, false, 10, sg_freq_done, NULL);
+}
 
 static void sg_cur_clear(void) {
     if(s_cur_valid) {
@@ -454,7 +507,7 @@ static void sg_rec_start(TriadaUi* ui) {
         triada_ui_toast(ui, "CC1101 not detected");
         return;
     }
-    s_rec_freq = sg_band_freq(s_band);
+    s_rec_freq = sg_effective_freq();
     s_rec_count = 0;
     s_rec_ovf = false;
     s_rec_poll_ms = 0;
@@ -486,6 +539,85 @@ static void sg_replay_current(TriadaUi* ui) {
     }
 }
 
+static void sg_sanitize_name(char* dst, size_t cap, const char* src) {
+    size_t j = 0;
+    for(size_t i = 0; src[i] && j + 1 < cap; i++) {
+        char c = src[i];
+        if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c == '-' || c == '.')
+            dst[j++] = c;
+        else if(c == ' ') dst[j++] = '_';
+    }
+    dst[j] = '\0';
+}
+
+static void sg_save_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    if(!s_cur_valid) return;
+    if(!triada_board_sd_present()) {
+        triada_ui_toast(ui, "No SD card");
+        return;
+    }
+    char clean[32];
+    sg_sanitize_name(clean, sizeof(clean), text);
+    if(!clean[0]) snprintf(clean, sizeof(clean), "capture");
+    char name[40];
+    if(sg_ends_sub(clean)) snprintf(name, sizeof(name), "%s", clean);
+    else snprintf(name, sizeof(name), "%s.sub", clean);
+
+    mkdir(SG_DIR, 0777);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%.63s", SG_DIR, name);
+
+    size_t len = triada_subghz_sub_serialize(&s_cur, NULL, 0);
+    if(len == 0) {
+        triada_ui_toast(ui, "Only RAW / Princeton can be saved");
+        return;
+    }
+    char* buf = (char*)malloc(len + 1);
+    if(!buf) {
+        triada_ui_toast(ui, "Out of memory");
+        return;
+    }
+    size_t w = triada_subghz_sub_serialize(&s_cur, buf, len + 1);
+    FILE* f = (w > 0) ? fopen(path, "wb") : NULL;
+    if(!f) {
+        free(buf);
+        triada_ui_toast(ui, "Cannot write SD");
+        return;
+    }
+    fwrite(buf, 1, w, f);
+    fclose(f);
+    free(buf);
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Saved %.30s", name);
+    triada_ui_toast(ui, msg);
+}
+
+static void sg_save_start(TriadaUi* ui) {
+    if(!s_cur_valid) {
+        triada_ui_toast(ui, "No signal: record or load .sub");
+        return;
+    }
+    char initial[24];
+    snprintf(initial, sizeof(initial), "capture");
+    if(triada_board_sd_present()) {
+        mkdir(SG_DIR, 0777);
+        for(int i = 1; i < 100; i++) {
+            char cand[24], path[128];
+            snprintf(cand, sizeof(cand), "rec_%02d", i);
+            snprintf(path, sizeof(path), "%s/%s.sub", SG_DIR, cand);
+            FILE* probe = fopen(path, "rb");
+            if(!probe) {
+                snprintf(initial, sizeof(initial), "%s", cand);
+                break;
+            }
+            fclose(probe);
+        }
+    }
+    ui_text_input(ui, "Save as (.sub)", initial, false, 24, sg_save_done, NULL);
+}
+
 static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
     if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
@@ -500,6 +632,7 @@ static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         if(s_recording) triada_ui_toast(ui, "Stop recording first");
         else if(s_read_list.sel == SG_READ_BAND) {
             s_band = sg_band_cycle(-1);
+            s_custom_freq_hz = 0;
             if(s_dev_ready) triada_subghz_set_band(&s_dev, s_band);
             ui->dirty = true;
         } else if(s_read_list.sel == SG_READ_REPEATS) {
@@ -512,6 +645,7 @@ static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         if(s_recording) triada_ui_toast(ui, "Stop recording first");
         else if(s_read_list.sel == SG_READ_BAND) {
             s_band = sg_band_cycle(+1);
+            s_custom_freq_hz = 0;
             if(s_dev_ready) triada_subghz_set_band(&s_dev, s_band);
             ui->dirty = true;
         } else if(s_read_list.sel == SG_READ_REPEATS) {
@@ -524,11 +658,7 @@ static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         switch((int)s_read_list.sel) {
         case SG_READ_BAND:
             if(s_recording) triada_ui_toast(ui, "Stop recording first");
-            else {
-                s_band = sg_band_cycle(+1);
-                if(s_dev_ready) triada_subghz_set_band(&s_dev, s_band);
-                ui->dirty = true;
-            }
+            else sg_freq_edit(ui);
             return true;
         case SG_READ_RECORD:
             if(s_recording) sg_rec_stop(ui);
@@ -545,6 +675,10 @@ static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         case SG_READ_REPLAY:
             if(s_recording) triada_ui_toast(ui, "Stop recording first");
             else sg_replay_current(ui);
+            return true;
+        case SG_READ_SAVE:
+            if(s_recording) triada_ui_toast(ui, "Stop recording first");
+            else sg_save_start(ui);
             return true;
         default:
             return true;
@@ -594,8 +728,9 @@ static void sg_read_row(
     (void)selected;
     switch(index) {
     case SG_READ_BAND:
-        snprintf(label, label_cap, "Band");
-        snprintf(value, value_cap, "%s", triada_subghz_band_name(s_band));
+        snprintf(label, label_cap, "Frequency");
+        snprintf(value, value_cap, "%.3f MHz%s", (double)sg_effective_freq() / 1000000.0,
+                 s_custom_freq_hz ? "*" : "");
         break;
     case SG_READ_RECORD:
         snprintf(label, label_cap, "Record raw OOK");
@@ -626,6 +761,11 @@ static void sg_read_row(
         break;
     case SG_READ_REPLAY:
         snprintf(label, label_cap, "Replay signal");
+        snprintf(value, value_cap, "SEL");
+        *value_color = ui->th->accent_hi;
+        break;
+    case SG_READ_SAVE:
+        snprintf(label, label_cap, "Save .sub");
         snprintf(value, value_cap, "SEL");
         *value_color = ui->th->accent_hi;
         break;
@@ -663,10 +803,399 @@ static TriadaScreen* sg_read_screen(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* .sub files                                                                */
+/* Analyzer (captured signal -> protocol / key / TE)                         */
 /* ------------------------------------------------------------------------- */
 
-#define SG_DIR "/sdcard/subghz"
+static triada_subghz_analysis_t s_an;
+static const triada_subghz_signal_t* s_an_next_src;
+
+/* Analyze either a RAW capture or a parsed key-file signal (the latter is
+ * expanded into one on-air frame first). */
+static bool sg_analyze_signal(const triada_subghz_signal_t* sig, triada_subghz_analysis_t* out) {
+    triada_subghz_analysis_init(out);
+    if(!sig) return false;
+    if(sig->raw && sig->raw_data && sig->raw_count > 0) {
+        return triada_subghz_analyze(sig->raw_data, sig->raw_count, sig->raw_first_level, out);
+    }
+    uint16_t frame[96];
+    size_t n = triada_subghz_signal_build(sig, frame, 96);
+    if(n == 0) return false;
+    bool ok = triada_subghz_analyze(frame, n, 0, out);
+    if(ok) out->repeats = 1;
+    return ok;
+}
+
+static void sg_analyzer_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    const triada_subghz_signal_t* src = s_an_next_src ? s_an_next_src : (s_cur_valid ? &s_cur : NULL);
+    s_an_next_src = NULL;
+    sg_analyze_signal(src, &s_an);
+    ui->dirty = true;
+}
+
+static void sg_analyzer_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 10, y = r.y + 6, w = TRIADA_SCREEN_W - 20, h = r.h - 12;
+    gfx_fill_round_rect(c, x, y, w, h, th->radius, th->surface);
+    gfx_round_frame(c, x, y, w, h, th->radius, th->border);
+
+    if(!s_cur_valid || !s_cur.raw_data || s_cur.raw_count == 0) {
+        const char* l1 = "No captured signal";
+        const char* l2 = "Record one in Read / replay first";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l1, th->font_title)) / 2, y + 30, l1,
+                 th->font_title, th->text);
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l2, th->font_text)) / 2, y + 62, l2,
+                 th->font_text, th->dim);
+        return;
+    }
+
+    gfx_text_clip(c, x + 12, y + 8, w - 24, s_an.valid ? s_an.protocol : "Unknown", th->font_title,
+                  s_an.valid ? th->accent_hi : th->yellow);
+    gfx_hline(c, x + 12, y + 34, w - 24, th->border);
+
+    char buf[40];
+    int ty = y + 41;
+    const int kx = x + 14, vx = x + 112;
+    if(s_an.valid) {
+        snprintf(buf, sizeof(buf), "%u bits", (unsigned)s_an.bit_count);
+        gfx_text(c, kx, ty, "Bits", th->font_text, th->dim);
+        gfx_text(c, vx, ty, buf, th->font_text, th->text);
+        ty += 17;
+        int width = (s_an.bit_count + 3) / 4;
+        if(width < 1) width = 1;
+        snprintf(buf, sizeof(buf), "0x%0*lX", width, (unsigned long)s_an.key);
+        gfx_text(c, kx, ty, "Key", th->font_text, th->dim);
+        gfx_text(c, vx, ty, buf, th->font_text, th->text);
+        ty += 17;
+    }
+    snprintf(buf, sizeof(buf), "%u us", (unsigned)s_an.te_us);
+    gfx_text(c, kx, ty, "TE", th->font_text, th->dim);
+    gfx_text(c, vx, ty, buf, th->font_text, th->text);
+    ty += 17;
+    snprintf(buf, sizeof(buf), "x%u sync %uT%s", (unsigned)s_an.repeats, (unsigned)s_an.sync_ratio,
+             s_an.inverted ? " inv" : "");
+    gfx_text(c, kx, ty, "Frames", th->font_text, th->dim);
+    gfx_text(c, vx, ty, buf, th->font_text, th->text);
+}
+
+static const TriadaScreenOps k_sg_analyzer_ops = {
+    .name = "subghz-analyzer",
+    .enter = sg_analyzer_enter,
+    .draw = sg_analyzer_draw,
+};
+
+static TriadaScreen k_sg_analyzer = {
+    .ops = &k_sg_analyzer_ops,
+    .title = "Sub-GHz analyzer",
+    .hints = "hold UP back",
+};
+
+static TriadaScreen* sg_analyzer_screen(void) {
+    return &k_sg_analyzer;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Brute force (PWM / Princeton-style keys)                                  */
+/* ------------------------------------------------------------------------- */
+
+enum {
+    SG_BRUTE_BAND = 0,
+    SG_BRUTE_BITS,
+    SG_BRUTE_TE,
+    SG_BRUTE_REPEATS,
+    SG_BRUTE_START,
+    SG_BRUTE_COUNT,
+    SG_BRUTE_RUN,
+    SG_BRUTE_PROGRESS,
+    SG_BRUTE_ITEMS,
+};
+
+static const uint8_t k_brute_bits[] = {10, 12, 14, 16, 20, 24};
+static const uint16_t k_brute_te[] = {300, 350, 400, 450, 500};
+static const uint8_t k_brute_rep[] = {1, 2, 3};
+static const uint32_t k_brute_count[] = {16, 64, 256, 1024, 4096, 16384, 65536};
+
+static TriadaList s_brute_list;
+static uint8_t s_brute_bits_idx = 5; /* 24 */
+static uint8_t s_brute_te_idx = 2; /* 400 */
+static uint8_t s_brute_rep_idx = 0; /* 1 */
+static uint32_t s_brute_start_key = 0;
+static uint8_t s_brute_count_idx = 2; /* 256 */
+static bool s_brute_running;
+static uint32_t s_brute_last_ui_ms;
+
+static uint32_t sg_brute_mask(uint8_t bits) {
+    return bits >= 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+}
+
+static void sg_brute_start(TriadaUi* ui) {
+    if(!s_dev_ready) {
+        triada_ui_toast(ui, "CC1101 not detected");
+        return;
+    }
+    uint8_t bits = k_brute_bits[s_brute_bits_idx % (sizeof(k_brute_bits) / sizeof(k_brute_bits[0]))];
+    uint32_t mask = sg_brute_mask(bits);
+    uint32_t start = s_brute_start_key & mask;
+    uint32_t count = k_brute_count[s_brute_count_idx % (sizeof(k_brute_count) / sizeof(k_brute_count[0]))];
+    if(count > mask + 1u) count = mask + 1u;
+    triada_subghz_brute_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.freq_hz = sg_band_freq(s_band);
+    cfg.te_us = k_brute_te[s_brute_te_idx % (sizeof(k_brute_te) / sizeof(k_brute_te[0]))];
+    cfg.bits = bits;
+    cfg.start_key = start;
+    cfg.end_key = (start + count - 1u) & mask;
+    cfg.repeats = k_brute_rep[s_brute_rep_idx % (sizeof(k_brute_rep) / sizeof(k_brute_rep[0]))];
+    if(!triada_subghz_brute_start(&s_dev, &cfg)) {
+        triada_ui_toast(ui, "Brute start failed");
+        return;
+    }
+    s_brute_running = true;
+    s_brute_last_ui_ms = ui_millis(ui);
+}
+
+static void sg_brute_stop(void) {
+    if(!s_brute_running) return;
+    triada_subghz_brute_stop(&s_dev);
+    s_brute_running = false;
+}
+
+static void sg_brute_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    sg_ensure();
+    s_brute_running = false;
+    ui_list_init(&s_brute_list, SG_BRUTE_ITEMS, apps_rows(ui));
+}
+
+static void sg_brute_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    sg_brute_stop();
+}
+
+static void sg_brute_key_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    uint32_t v = 0;
+    bool any = false;
+    for(const char* p = text; p && *p; p++) {
+        char c = *p;
+        int d = -1;
+        if(c >= '0' && c <= '9') d = c - '0';
+        else if(c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if(c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        if(d < 0) continue;
+        v = (v << 4) | (uint32_t)d;
+        any = true;
+    }
+    if(any) s_brute_start_key = v;
+    ui->dirty = true;
+}
+
+static void sg_brute_start_edit(TriadaUi* ui) {
+    char initial[12];
+    uint8_t bits = k_brute_bits[s_brute_bits_idx % (sizeof(k_brute_bits) / sizeof(k_brute_bits[0]))];
+    int width = (bits + 3) / 4;
+    if(width < 1) width = 1;
+    if(width > 8) width = 8;
+    snprintf(initial, sizeof(initial), "%0*lX", width, (unsigned long)(s_brute_start_key & sg_brute_mask(bits)));
+    ui_text_input(ui, "Start key (hex)", initial, false, 8, sg_brute_key_done, NULL);
+}
+
+static void sg_brute_cycle(int delta) {
+    int sel = s_brute_list.sel;
+    if(sel == SG_BRUTE_BAND) {
+        s_band = sg_band_cycle(delta);
+        if(s_dev_ready) triada_subghz_set_band(&s_dev, s_band);
+    } else if(sel == SG_BRUTE_BITS) {
+        int n = (int)(sizeof(k_brute_bits) / sizeof(k_brute_bits[0]));
+        s_brute_bits_idx = (uint8_t)(((int)s_brute_bits_idx + delta + n) % n);
+    } else if(sel == SG_BRUTE_TE) {
+        int n = (int)(sizeof(k_brute_te) / sizeof(k_brute_te[0]));
+        s_brute_te_idx = (uint8_t)(((int)s_brute_te_idx + delta + n) % n);
+    } else if(sel == SG_BRUTE_REPEATS) {
+        int n = (int)(sizeof(k_brute_rep) / sizeof(k_brute_rep[0]));
+        s_brute_rep_idx = (uint8_t)(((int)s_brute_rep_idx + delta + n) % n);
+    } else if(sel == SG_BRUTE_COUNT) {
+        int n = (int)(sizeof(k_brute_count) / sizeof(k_brute_count[0]));
+        s_brute_count_idx = (uint8_t)(((int)s_brute_count_idx + delta + n) % n);
+    }
+}
+
+static bool sg_brute_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_brute_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_brute_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
+        if(s_brute_running) triada_ui_toast(ui, "Stop brute first");
+        else {
+            sg_brute_cycle(-1);
+            ui->dirty = true;
+        }
+        return true;
+    }
+    if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
+        if(s_brute_running) triada_ui_toast(ui, "Stop brute first");
+        else {
+            sg_brute_cycle(+1);
+            ui->dirty = true;
+        }
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        int sel = s_brute_list.sel;
+        if(sel == SG_BRUTE_RUN) {
+            if(s_brute_running) {
+                sg_brute_stop();
+                triada_ui_toast(ui, "Brute stopped");
+            } else {
+                sg_brute_start(ui);
+            }
+            ui->dirty = true;
+        } else if(sel == SG_BRUTE_PROGRESS) {
+            return true;
+        } else if(s_brute_running) {
+            triada_ui_toast(ui, "Stop brute first");
+        } else if(sel == SG_BRUTE_START) {
+            sg_brute_start_edit(ui);
+        } else {
+            sg_brute_cycle(+1);
+            ui->dirty = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool sg_brute_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(!s_brute_running || !s_dev_ready) return false;
+    triada_board_spi_lock();
+    bool more = triada_subghz_brute_step(&s_dev);
+    triada_board_spi_unlock();
+    if(!more || !triada_subghz_brute_running(&s_dev)) {
+        s_brute_running = false;
+        if(ui) triada_ui_toast(ui, "Brute finished");
+        return true;
+    }
+    if((now_ms - s_brute_last_ui_ms) >= 120u) {
+        s_brute_last_ui_ms = now_ms;
+        return true;
+    }
+    return false;
+}
+
+static void sg_brute_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    TriadaUi* ui = (TriadaUi*)ctx;
+    (void)selected;
+    uint8_t bits = k_brute_bits[s_brute_bits_idx % (sizeof(k_brute_bits) / sizeof(k_brute_bits[0]))];
+    char keybuf[16];
+    switch(index) {
+    case SG_BRUTE_BAND:
+        snprintf(label, label_cap, "Band");
+        snprintf(value, value_cap, "%s", triada_subghz_band_name(s_band));
+        break;
+    case SG_BRUTE_BITS:
+        snprintf(label, label_cap, "Bits");
+        snprintf(value, value_cap, "%u", (unsigned)bits);
+        break;
+    case SG_BRUTE_TE:
+        snprintf(label, label_cap, "TE");
+        snprintf(value, value_cap, "%u us",
+                 (unsigned)k_brute_te[s_brute_te_idx % (sizeof(k_brute_te) / sizeof(k_brute_te[0]))]);
+        break;
+    case SG_BRUTE_REPEATS:
+        snprintf(label, label_cap, "Repeats");
+        snprintf(value, value_cap, "x%u",
+                 (unsigned)k_brute_rep[s_brute_rep_idx % (sizeof(k_brute_rep) / sizeof(k_brute_rep[0]))]);
+        break;
+    case SG_BRUTE_START: {
+        snprintf(label, label_cap, "Start key");
+        int width = (bits + 3) / 4;
+        if(width < 1) width = 1;
+        snprintf(keybuf, sizeof(keybuf), "0x%0*lX", width, (unsigned long)(s_brute_start_key & sg_brute_mask(bits)));
+        snprintf(value, value_cap, "%s", keybuf);
+        break;
+    }
+    case SG_BRUTE_COUNT:
+        snprintf(label, label_cap, "Count");
+        snprintf(value, value_cap, "%lu",
+                 (unsigned long)k_brute_count[s_brute_count_idx % (sizeof(k_brute_count) / sizeof(k_brute_count[0]))]);
+        break;
+    case SG_BRUTE_RUN:
+        snprintf(label, label_cap, "Brute force");
+        if(s_brute_running) {
+            snprintf(value, value_cap, "STOP");
+            *value_color = ui->th->red;
+        } else {
+            snprintf(value, value_cap, "START");
+            *value_color = ui->th->green;
+        }
+        break;
+    case SG_BRUTE_PROGRESS:
+        snprintf(label, label_cap, "Progress");
+        if(s_brute_running || triada_subghz_brute_total(&s_dev) > 0) {
+            int width = (bits + 3) / 4;
+            if(width < 1) width = 1;
+            snprintf(keybuf, sizeof(keybuf), "0x%0*lX", width, (unsigned long)triada_subghz_brute_current(&s_dev));
+            snprintf(value, value_cap, "%s %lu/%lu", keybuf,
+                     (unsigned long)triada_subghz_brute_tried(&s_dev),
+                     (unsigned long)triada_subghz_brute_total(&s_dev));
+        } else {
+            snprintf(value, value_cap, "idle");
+        }
+        break;
+    default:
+        label[0] = '\0';
+        break;
+    }
+}
+
+static void sg_brute_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    TriadaRect r = ui_content_rect(ui);
+    r.y += 4;
+    r.h -= 4;
+    ui_list_draw(c, ui->th, r, &s_brute_list, sg_brute_row, ui);
+}
+
+static const TriadaScreenOps k_sg_brute_ops = {
+    .name = "subghz-brute",
+    .enter = sg_brute_enter,
+    .exit = sg_brute_exit,
+    .input = sg_brute_input,
+    .draw = sg_brute_draw,
+    .tick = sg_brute_tick,
+};
+
+static TriadaScreen k_sg_brute = {
+    .ops = &k_sg_brute_ops,
+    .title = "Brute force",
+    .hints = "SEL change/run   LEFT/RIGHT +/-   hold UP back",
+};
+
+static TriadaScreen* sg_brute_screen(void) {
+    return &k_sg_brute;
+}
+
+/* ------------------------------------------------------------------------- */
+/* .sub files                                                                */
+/* ------------------------------------------------------------------------- */
 
 static char s_files[SG_SUB_MAX_FILES][64];
 static int s_file_count;
@@ -846,6 +1375,17 @@ static bool sg_detail_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tria
         }
         return true;
     }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+        if(!s_file_sig_valid) return true;
+        triada_subghz_analysis_t probe;
+        if(sg_analyze_signal(&s_file_sig, &probe)) {
+            s_an_next_src = &s_file_sig;
+            ui_push(ui, sg_analyzer_screen(), +1);
+        } else {
+            triada_ui_toast(ui, "Analyzer: not recognized");
+        }
+        return true;
+    }
     return false;
 }
 
@@ -895,7 +1435,7 @@ static const TriadaScreenOps k_sg_detail_ops = {
 static TriadaScreen k_sg_detail = {
     .ops = &k_sg_detail_ops,
     .title = "",
-    .hints = "SEL replay   hold UP back",
+    .hints = "SEL replay  hold SEL analyze  hold UP back",
 };
 
 static TriadaScreen* sg_file_detail_screen(void) {

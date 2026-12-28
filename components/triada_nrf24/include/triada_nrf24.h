@@ -132,6 +132,13 @@ typedef struct triada_nrf24 {
     triada_nrf_blespam_mode_t spam_mode;
     uint8_t spam_ch_idx;   /* cursor over adv channels {2,26,80} */
     uint16_t spam_counter; /* packets sent since start (payload rotation) */
+
+    /* --- MouseJack sniffer / injection state --- */
+    bool sniffing;         /* promiscuous RX active (triada_nrf_sniff_start) */
+    uint8_t sniff_ch_idx;  /* cursor over ESB channels 2..84 */
+    uint16_t mj_ms_seq;    /* Microsoft frame sequence counter (wraps) */
+    bool mj_sync_valid;    /* mj_sync_addr holds the last synced target */
+    uint8_t mj_sync_addr[5];
 } triada_nrf24_t;
 
 /* ------------------------------------------------------------------ */
@@ -209,6 +216,100 @@ void triada_nrf_blespam_stop(triada_nrf24_t* dev);
 /* Addition: human-readable mode name ("APPLE","SAMSUNG","GOOGLE",
  * "MICROSOFT","RANDOM"). */
 const char* triada_nrf_blespam_mode_name(triada_nrf_blespam_mode_t mode);
+
+/* ------------------------------------------------------------------ */
+/* MouseJack: promiscuous ESB sniffing + HID keystroke injection        */
+/* (public research technique, Bastille Research MouseJack /            */
+/*  EvilMouse lineage; original implementation)                         */
+/* ------------------------------------------------------------------ */
+
+/* ESB hop range used by the sniffer (2402..2484 MHz, 2 Mbps). */
+#define TRIADA_NRF_MJ_CH_MIN 2u
+#define TRIADA_NRF_MJ_CH_MAX 84u
+
+typedef enum {
+    TRIADA_NRF_MJ_NONE = 0,
+    TRIADA_NRF_MJ_MS_NANO,  /* Microsoft unencrypted dongle */
+    TRIADA_NRF_MJ_MS_CRYPT, /* Microsoft "encrypted" dongle (XOR with address) */
+    TRIADA_NRF_MJ_LOGITECH, /* Logitech Unifying dongle (plaintext keystrokes) */
+} triada_nrf_mj_type_t;
+
+/* Discovered injectable device. Fill/dedupe is done by mj_scan_poll. */
+typedef struct {
+    uint8_t address[5]; /* on-air address bytes as captured */
+    uint8_t channel;    /* 2..84 */
+    uint8_t type;       /* triada_nrf_mj_type_t */
+    uint16_t hits;      /* sightings since discovery */
+} triada_nrf_mj_target_t;
+
+/* One decoded Enhanced Shockburst frame from the promiscuous sniffer. */
+typedef struct {
+    uint8_t channel;    /* channel the frame was captured on */
+    uint8_t length;     /* ESB payload length (1..23 in 32-byte captures) */
+    uint8_t payload[32];
+    uint8_t address[5]; /* on-air address bytes */
+    uint8_t addr_len;   /* always 5 */
+    bool crc_ok;        /* always true when returned by the sniffer */
+} triada_nrf_esb_packet_t;
+
+/* Promiscuous RX bring-up: CRC off, auto-ack off, 2 Mbps, 2-byte "noise"
+ * address match on pipes P0..P5, 32-byte captures, parked on channel 2. */
+bool triada_nrf_sniff_start(triada_nrf24_t* dev);
+
+/* Sweeps channels 2..84 internally across calls (>=1 channel slice per call,
+ * dwell 500 us each). Returns true when one CRC-valid ESB frame was decoded
+ * into *pkt (pkt->crc_ok = true), false when the budget was spent without a
+ * valid capture. Requires sniff_start first. */
+bool triada_nrf_sniff_poll(triada_nrf24_t* dev, triada_nrf_esb_packet_t* pkt, uint32_t budget_us);
+
+/* Power down + flush both FIFOs, clears the sniffing flag. */
+void triada_nrf_sniff_stop(triada_nrf24_t* dev);
+
+/* "MS" (MS_NANO), "MS*" (MS_CRYPT), "LG" (LOGITECH), "?" otherwise. */
+const char* triada_nrf_mj_type_name(uint8_t type);
+
+/* MouseJack scan: sniff for budget_us (same slicing as sniff_poll) and
+ * fingerprint every CRC-valid payload; new devices are appended to targets[]
+ * (caller-owned array), repeats bump hits and refresh the channel. *count is
+ * set to the number of valid entries. Returns false on invalid arguments or
+ * when sniffing is not running; true when the budget was consumed (even with
+ * zero finds). */
+bool triada_nrf_mj_scan_poll(triada_nrf24_t* dev, triada_nrf_mj_target_t* targets, size_t max,
+                             size_t* count, uint32_t budget_us);
+
+/* Blocking HID keystroke injection to a scanned target: configures TX
+ * (5-byte address, auto-ack off, 2 Mbps, PA max), syncs the target once
+ * (Microsoft: 6 neutral frames; Logitech: wake frame), then transmits the
+ * key-down and key-up frames, each repeated 5 times. */
+bool triada_nrf_mj_send_key(triada_nrf24_t* dev, const triada_nrf_mj_target_t* target,
+                            uint8_t modifier, uint8_t hid_usage);
+
+/* Type ASCII text as a sequence of keystrokes ('\n' = Enter, '\t' = Tab,
+ * unsupported characters are skipped). Blocking. */
+bool triada_nrf_mj_inject_text(triada_nrf24_t* dev, const triada_nrf_mj_target_t* target,
+                               const char* text);
+
+/* ASCII 0x20..0x7E -> {left-shift modifier, HID keyboard usage}. Returns
+ * false for characters outside the table ('\n' and '\t' are mapped by the
+ * callers, not here). NULL output pointers are allowed. */
+bool triada_nrf_hid_ascii(uint8_t c, uint8_t* modifier, uint8_t* usage);
+
+/* Convert text to (modifier, usage) report pairs; returns the number of
+ * reports written (capped at max). '\n'/'\t' map to Enter/Tab, unsupported
+ * characters are skipped. */
+size_t triada_nrf_hid_ascii_to_reports(const char* text, uint8_t* out_mod, uint8_t* out_usage,
+                                       size_t max);
+
+/* CRC16-CCITT (poly 0x1021, init 0xFFFF for ESB), MSB-first, processes the
+ * low `bits` bits (1..8) of `value`. Exposed for host tests and ESB parsing. */
+uint16_t triada_nrf_crc16_update(uint16_t crc, uint8_t value, uint8_t bits);
+
+/* Decode one ESB frame from a raw promiscuous 32-byte capture. Tries the
+ * buffer as-is and, failing that, realigns by shifting the whole buffer one
+ * bit right (radio locked one bit early / other preamble polarity); on
+ * CRC16 match fills pkt (addr, payload, length; channel untouched) and
+ * returns true. */
+bool triada_nrf_esb_parse(const uint8_t* raw, size_t size, triada_nrf_esb_packet_t* pkt);
 
 #ifdef __cplusplus
 }

@@ -147,12 +147,13 @@ static void emu_self_test(void* ctx, char* out, size_t cap) {
 static void emu_settings_changed(void* ctx, const TriadaSettings* s) {
     (void)ctx;
     printf(
-        "[emu] settings: brightness=%u dim=%us sleep=%us rows=%u theme=%s\n",
+        "[emu] settings: brightness=%u dim=%us sleep=%us rows=%u theme=%s log=%u\n",
         (unsigned)s->brightness,
         (unsigned)s->dim_sec,
         (unsigned)s->sleep_sec,
         (unsigned)s->list_rows,
-        s->theme);
+        s->theme,
+        (unsigned)s->log_level);
 }
 
 static void emu_factory_reset(void* ctx) {
@@ -231,6 +232,7 @@ static TriadaUi* create_ui(void) {
     s.dim_sec = 180;
     s.sleep_sec = 300;
     s.list_rows = 7;
+    s.log_level = 3;
     snprintf(s.theme, sizeof(s.theme), "%s", g_emu_theme ? g_emu_theme : "dark-blue");
     return triada_ui_create(&p, &s);
 }

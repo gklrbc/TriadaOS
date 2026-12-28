@@ -1,11 +1,11 @@
-# triada_nrf24 — nRF24L01+ backend (jammer, spectrum, BLE spam)
+# triada_nrf24 — nRF24L01+ backend (jammer, spectrum, BLE spam, MouseJack)
 
 Transport-driven driver for the Triada handheld's Ebyte E01-ML01DP5 (nRF24L01+,
 CSN 10 / CE 3, shared SPI2: SCK 12, MOSI 11, MISO 13). The whole component is
-one pure-C11 file (`src/triada_nrf24_core.c`) that talks to the radio only
-through the callbacks in `triada_nrf24_transport_t`, so it builds inside
-ESP-IDF and on the host (see `tests/triada_nrf24/`, 557 checks, MSVC `/W4`
-clean). No UI, no ESP-IDF headers, no RTOS objects.
+pure C11 (`src/triada_nrf24_core.c` + `src/triada_nrf24_mj.c`) that talks to
+the radio only through the callbacks in `triada_nrf24_transport_t`, so it
+builds inside ESP-IDF and on the host (see `tests/triada_nrf24/`, 557 + 689
+checks, MSVC `/W4` clean). No UI, no ESP-IDF headers, no RTOS objects.
 
 ## 1. Public API (docs/ARCH.md §5.1)
 
@@ -17,6 +17,11 @@ Exactly as contracted, plus the additions marked **[+]**:
 - **[+] `triada_nrf_jam_strategy_name`**, **[+] `triada_nrf_jam_sweeps`**,
   **[+] `triada_nrf_jam_strategy`** (getter for the AUTO-resolved strategy)
 - `triada_nrf_blespam_start / step / stop` **[+] `triada_nrf_blespam_mode_name`**
+- **[+] MouseJack (§6): `triada_nrf_sniff_start / sniff_poll / sniff_stop`,
+  `triada_nrf_mj_scan_poll`, `triada_nrf_mj_send_key`,
+  `triada_nrf_mj_inject_text`, `triada_nrf_mj_type_name`, plus the pure
+  helpers `triada_nrf_crc16_update`, `triada_nrf_esb_parse`,
+  `triada_nrf_hid_ascii`, `triada_nrf_hid_ascii_to_reports`**
 
 Additions to the transport struct (allowed by §5.1, appended at the end so
 existing initializers keep working):
@@ -103,7 +108,7 @@ TX_ADDR=RX_ADDR_P0 = FF FF; RF_CH=ch; RF_SETUP = rate|pa<<1; CONFIG=0x02; CE hig
 Hop: `RF_CH=ch`, then one 3-byte transfer `{W_TX_PAYLOAD_NOACK(0xB0), 0xFF,
 0xFF}`. CE stays HIGH for the whole run.
 
-### stop (all strategies + BLE spam)
+### stop (all strategies + BLE spam + MouseJack sniffer)
 ```
 CONFIG=0x00; RF_SETUP=0x0E; CE low; FLUSH_TX
 ```
@@ -186,7 +191,124 @@ omnidirectional burst despite the missing BLE CRC24 (the nRF24 cannot compute
 it; CRC is off) — visibility is probabilistic and range-limited; document it
 as such in the UI. `blespam_stop()` runs the standard stop sequence.
 
-## 6. Budgeted stepping (`jam_step` / `blespam_step`)
+## 6. MouseJack: promiscuous sniffer + HID injection (`triada_nrf24_mj.c`)
+
+Implementation of the publicly documented MouseJack technique (Bastille
+Research 2016 / EvilMouse lineage; original code, protocol facts only from
+the published research) against vulnerable Microsoft and Logitech wireless
+dongles. All state lives in `struct triada_nrf24` (`sniffing`, `sniff_ch_idx`,
+`mj_ms_seq`, `mj_sync_valid`, `mj_sync_addr`), appended after the BLE-spam
+fields.
+
+### 6.1 Promiscuous RX (sniff_start)
+
+CRC and auto-ack off, 2 Mbps, 32-byte captures, 2-byte "noise" address match:
+
+```
+CE low; CONFIG=0x00; EN_AA=0; SETUP_RETR=0; DYNPD=0; FEATURE=0;
+FLUSH_TX; FLUSH_RX; SETUP_AW=0 (illegal value -> 2-byte match);
+EN_RXADDR=0x3F;
+RX_ADDR_P0 = 55 55;  RX_ADDR_P1 = AA AA (2-byte writes);
+RX_ADDR_P2..P5 = A0 / AB / AC / AD (1-byte LSBs; upper byte = P1's 0xAA);
+RX_PW_P0..P5 = 32;
+RF_CH=2; RF_SETUP=0x0F (2 Mbps | PA max | LNA);
+CONFIG=0x03 (PWR_UP|PRIM_RX, EN_CRC=0); CE high
+```
+
+`sniff_stop()` runs the standard stop (`CONFIG=0x00; RF_SETUP=0x0E; CE low;
+FLUSH_TX`) plus `FLUSH_RX` and clears `sniffing`.
+
+### 6.2 Channel sweep and capture decode (sniff_poll / mj_scan_poll)
+
+Each poll call runs budgeted channel slices, at least one per call (like the
+jammer steppers; 540 us/slice estimated when `micros()` is NULL, hard cap
+5000 slices). One slice = CE low, `RF_CH = 2 + (idx % 83)` (channels 2..84),
+CE high, 500 us dwell, then the RX FIFO is drained (FIFO_STATUS bit 0 poll,
+max 8 entries, `R_RX_PAYLOAD` 33-byte transfers); undecodable leftovers are
+dropped with `FLUSH_RX`.
+
+The raw capture layout (32 bytes):
+
+```
+[0..4]        5-byte on-air address
+[5]           PCF high byte: payload length (bits 7..2) + PID (bits 1..0)
+[6] bit 7     PCF NO_ACK bit; payload bits follow one bit left of the grid:
+payload[x]  = ((buf[6+x] << 1) & 0xFF) | (buf[7+x] >> 7)
+[6+len..8+len] CRC16, misaligned: 7 bits + 8 bits + 1 bit:
+crc_given  = ((buf[6+len] & 0x7F) << 9) | (buf[7+len] << 1) | (buf[8+len] >> 7)
+```
+
+The CRC covers the raw captured bit stream: bytes `buf[0..5+len]` plus the
+trailing PCF NO_ACK bit, fed MSB-first through CRC16-CCITT (poly 0x1021,
+init 0xFFFF — `triada_nrf_crc16_update`). A capture is accepted on the first
+attempt or, failing that, after a right-shift of the whole buffer by one bit
+(second preamble alignment; recovers captures where the radio locked one bit
+late — the recovered frame's first address bit reads 0, so 0x55-prefixed
+addresses decode, 0xAA-prefixed ones are lost in that alignment). Valid
+frames are emitted as `triada_nrf_esb_packet_t` (address, payload, length,
+channel; `length` is bounded to 1..23 in 32-byte captures).
+
+Payload fingerprinting (published signatures, `triada_nrf_mj_type_name`):
+"MS" = len 19 && `[0]==0x08 && [6]==0x40`; "MS*" = len 19 && `[0]==0x0A`;
+"LG" = `[0]==0x00` with (len 10 && `[1]` ∈ {0xC2, 0x4F}) or (len 22 &&
+`[1]==0xD3`) or (len 5 && `[1]==0x40`). `mj_scan_poll` adds new devices to a
+caller-owned target array, dedupes by the 5-byte address (repeat sightings
+bump `hits` and refresh `channel`) and returns true once the budget is spent
+(even with zero finds).
+
+### 6.3 HID injection (mj_send_key / mj_inject_text)
+
+TX bring-up per send (blocking, CE low afterwards):
+
+```
+CE low; CONFIG=0x00; EN_AA=0; SETUP_RETR=0; SETUP_AW=3 (5-byte address);
+DYNPD=0; FEATURE=0; RF_CH=target.channel; RF_SETUP=0x0E (2 Mbps | PA max);
+TX_ADDR = RX_ADDR_P0 = target.address; RX_PW_P0 = 19 (MS) / 10 (LG);
+STATUS=0x70; FLUSH_TX; FLUSH_RX; CONFIG=0x02; delay 5000us (power-up)
+```
+
+Every frame is pushed 5x as `W_TX_PAYLOAD_NOACK` with a CE pulse
+(high 150 us, low) per transmission. The first use of a target gets a one-time
+sync (remembered per address in `mj_sync_addr`): Microsoft receives 6 neutral
+frames (2 ms apart), Logitech receives the wake frame
+`00 4F 00 04 B0 10 00 00 00 ED` (sleep-timer reset).
+
+Microsoft frame (19 bytes): `[0]=0x08`, `[1..3]=0`, `[4..5]=sequence LE`,
+`[6]=0x43`, keystroke frames add `[7]=modifier`, `[9]=HID usage`; `[18] =
+~XOR(bytes 0..17)`. MS_CRYPT targets mask bytes 4..18 with
+`frame[i] ^= address[(i-4) % 5]`. Key-down is followed after 5 ms by a
+key-up frame (same shape, modifier/usage zero, next sequence value); the
+16-bit sequence counter increments per frame and wraps freely.
+
+Logitech frame (10 bytes): `[0]=0x00`, `[1]=0xC1`, `[2]=modifier`,
+`[3..8]=HID keycodes (first = usage)`, `[9] = (uint8_t)(0x100 - sum(bytes
+0..8))`; release = same frame with modifier 0 and all keycodes 0. 5 ms gaps
+separate wake/press/release frames.
+
+`mj_inject_text` maps ASCII through `triada_nrf_hid_ascii` (full 0x20..0x7E
+table: a..z = 0x04..0x1D, 1..9 = 0x1E..0x26, 0 = 0x27, Enter 0x28, Esc 0x29,
+Backspace 0x2A, Tab 0x2B, Space 0x2C and the shifted/unshifted symbol set;
+left-shift modifier 0x02 for uppercase and shifted symbols), maps `\n` →
+Enter and `\t` → Tab, skips unsupported characters, and skips the radio
+session entirely for text with nothing mappable.
+
+### 6.4 Limitations
+
+- 32-byte promiscuous captures bound the decodable payload length to 23
+  bytes (MS 19 / LG 10 / LG 22* fit; the LG 22-byte variant is fingerprinted
+  but its payload cannot fully fit a capture).
+- The one-bit realignment only recovers 0x55-prefixed addresses (0xAA ones
+  are missed in that alignment).
+- Injection is blind (no ACK, no retransmit feedback): success depends on
+  range/timing; MS sequence resync happens only when the target address
+  changes, so a dongle that rebooted mid-session needs a re-scan or a target
+  switch to re-sync.
+- Blocking by design: `send_key` spends ~40 ms per keystroke (setup 5 ms +
+  frame pulses + 5 ms gaps); text injection is proportional.
+- `delay_us == NULL` degrades the power-up/gap timing; `micros() == NULL`
+  makes the sniff budget approximate (540 us/slice estimate).
+
+## 7. Budgeted stepping (`jam_step` / `blespam_step`)
 
 Both steppers loop "hop + budget check" until `budget_us` is spent, always
 perform at least one hop per call and hard-stop at 20000 hops:
@@ -201,13 +323,13 @@ task while holding the SPI bus lock (`spi_lock/spi_unlock`), then feed
 `hops/sweeps/current_channel` to the display. `jam_hops()` is monotonic per
 run and reset by `jam_start`.
 
-## 7. Integration notes
+## 8. Integration notes
 
 - `CMakeLists.txt`: `idf_component_register(SRCS "src/triada_nrf24_core.c"
-  INCLUDE_DIRS "include")`. The board component owns SPI2; main wires the
-  transport and passes it to `init()`. Typical `REQUIRES`: nothing beyond the
-  IDF components used by the board (this component has none); a UI component
-  would `PRIVATE_REQUIRE triada_nrf24`.
+  "src/triada_nrf24_mj.c" INCLUDE_DIRS "include")`. The board component owns
+  SPI2; main wires the transport and passes it to `init()`. Typical
+  `REQUIRES`: nothing beyond the IDF components used by the board (this
+  component has none); a UI component would `PRIVATE_REQUIRE triada_nrf24`.
 - Pins (from `docs/ARCH.md`): CSN GPIO10, CE GPIO3, shared SPI2 at SCK 12 /
   MOSI 11 / MISO 13. IRQ is not routed — everything is polling/timed, there is
   no interrupt-driven path by design.
@@ -227,17 +349,21 @@ run and reset by `jam_start`.
   victims on BT AFH; fixed-channel devices (mice, dongles, FPV) are reliably
   blacked out. Channel 86 in the BT list is outside the 0..84 "jam range" used
   by FULL/FIXED but is a legal nRF24 channel (0..125).
-- Limitations: no RX/sniffer path in this component (MouseJacker/sniffer are
-  future work per PLAN.md); BLE spam has no CRC24; `delay_us==NULL` degrades
-  all timed sequences; `micros()==NULL` makes budgets approximate; the
-  spectrum scan is slow by design (140+ us per channel, radio off-limits while
-  running).
+- Limitations: BLE spam has no CRC24; `delay_us==NULL` degrades all timed
+  sequences; `micros()==NULL` makes budgets approximate; the spectrum scan is
+  slow by design (140+ us per channel, radio off-limits while running).
+  MouseJack specifics in §6.4. Sniffing and jamming/BLE-spam share the radio:
+  stop one feature before starting another (each `*_start` reconfigures the
+  chip and clears the other feature's flag).
 
-## 8. Host tests
+## 9. Host tests
 
-`tests/triada_nrf24/run_tests.bat` builds with MSVC `/std:c11 /W4` and runs a
-fake transport (in-memory register file, live FIFO_STATUS model, 3-deep TX
-FIFO that drains in real time, CE history, structured SPI/delay log, fake
+`tests/triada_nrf24/run_tests.bat` builds two MSVC `/std:c11 /W4` exes and
+runs them.
+
+`test_nrf24_core.exe` (core + jammer/BLE spam, 557 checks) uses a fake
+transport (in-memory register file, live FIFO_STATUS model, 3-deep TX FIFO
+that drains in real time, CE history, structured SPI/delay log, fake
 microsecond clock). Coverage: probe (+failure paths), every preset's channel
 list/count, jam defaults and AUTO resolution, exact CW/CW_REUSE/FLOOD/
 NOACK_SPAM start sequences, per-hop sequences and CE patterns, budget
@@ -245,3 +371,20 @@ accounting (micros and estimate paths, 1-hop minimum, 20000-hop cap),
 sequential sweep counting, deterministic random hop, RPD scan (values, clamps,
 per-channel CE pattern), BLE spam start sequence + exact payload bytes for all
 modes + budget, stop/power-down, diag string, NULL-argument safety.
+
+`test_mj.exe` (core + MouseJack, 689 checks) extends the fake transport with
+an RX FIFO (queued 32-byte captures, live RX_EMPTY/RX_DR modeling) and a
+test-side ESB encoder that packs [address][PCF][payload][CRC16] into both
+capture alignments. Coverage: CRC16-CCITT (check vector "123456789" → 0x29B1,
+bit-sliced equivalence), ESB parser (both alignments, CRC/address/length
+corruption rejection, bound checks), HID ASCII table (full 0x20..0x7E range,
+shifted/unshifted symbol set, unsupported characters), report conversion
+(Enter/Tab mapping, max capping, NULL safety), exact sniff start/stop register
+sequences, slice channel sweep 2..84 with wrap, sniff_poll with fed captures
+(aligned, shifted, garbage-drain, micros path), scan fingerprinting + dedupe
++ hits + capacity clamp, Microsoft frame builder (checksum, sequence
+continuity and wraparound, neutral sync frames, crypt XOR unmasking), TX
+bring-up registers, 5x retransmission and CE pattern, Logitech wake/press/
+release frames with checksum, inject_text sequences (shift mapping, Enter,
+unsupported-character skipping, empty-session shortcut), NULL-argument
+safety for the whole MouseJack API.

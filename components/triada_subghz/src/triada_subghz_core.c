@@ -6,6 +6,7 @@
  */
 
 #include "triada_subghz.h"
+#include "triada_subghz_internal.h"
 
 #include <ctype.h>
 #include <stddef.h>
@@ -878,6 +879,7 @@ typedef struct {
     bool raw_list;      /* RAW_Data section started */
     bool have_protocol;
     bool have_freq;
+    bool have_te;
 } sg_parse_state_t;
 
 /* Fetch the next line (without trailing CR/LF). */
@@ -1105,12 +1107,21 @@ static bool sg_parse_line(const char* line, size_t n, triada_subghz_signal_t* si
         return true;
     }
     if (sg_key_match(line, n, "Protocol", &val, &val_len)) {
-        char proto[24];
-        sg_token(val, val_len, proto, sizeof(proto));
-        if (proto[0] != '\0') {
-            strcpy(sig->protocol, proto);
+        /* Protocol names may contain spaces ("Nice FLO"): take the whole
+         * trimmed value, not just the first token. */
+        while (val_len > 0u && (*val == ' ' || *val == '\t')) {
+            val++;
+            val_len--;
+        }
+        while (val_len > 0u && (val[val_len - 1u] == ' ' || val[val_len - 1u] == '\t')) {
+            val_len--;
+        }
+        if (val_len > 0u) {
+            size_t copy = (val_len < sizeof(sig->protocol) - 1u) ? val_len : sizeof(sig->protocol) - 1u;
+            memcpy(sig->protocol, val, copy);
+            sig->protocol[copy] = '\0';
             st->have_protocol = true;
-            sig->raw = (strcmp(proto, "RAW") == 0);
+            sig->raw = (strcmp(sig->protocol, "RAW") == 0);
         }
         return true;
     }
@@ -1136,6 +1147,7 @@ static bool sg_parse_line(const char* line, size_t n, triada_subghz_signal_t* si
         }
         if (ok) {
             sig->te = (uint16_t)te;
+            st->have_te = true;
         }
         return true;
     }
@@ -1182,17 +1194,26 @@ bool triada_subghz_sub_parse(const char* text, size_t len, triada_subghz_signal_
             return false;
         }
     } else {
-        if (strcmp(sig.protocol, "Princeton") != 0) {
-            /* Other key-file protocols: keep common fields; not replayable. */
-        } else {
+        sg_proto_id_t pid = sg_proto_by_name(sig.protocol);
+        if (pid == SG_PROTO_PRINCETON) {
             if (sig.bit == 0u) {
                 triada_subghz_signal_free(&sig);
                 return false;
             }
-            if (sig.te == 0u) {
-                sig.te = 400u; /* Flipper Princeton default */
+            if (!st.have_te || sig.te == 0u) {
+                sig.te = 400u; /* legacy Princeton default when TE is absent */
+            }
+        } else if (pid != SG_PROTO_UNKNOWN) {
+            if (!sg_proto_bits_ok(pid, sig.bit)) {
+                triada_subghz_signal_free(&sig);
+                return false;
+            }
+            if (!st.have_te || sig.te == 0u) {
+                sig.te = sg_proto_default_te(pid);
             }
         }
+        /* Unknown key-file protocols keep their common fields; they parse
+         * (so the browser can show them) but are not replayable. */
     }
     /* Replace the caller's previous content without leaking it. */
     triada_subghz_signal_free(out);
@@ -1296,7 +1317,9 @@ static size_t sg_serialize_sig(const triada_subghz_signal_t* sig, char* out, siz
         sg_sputc(&b, '\n');
         sg_sputs(&b, "Preset: ");
         sg_sputline(&b, preset);
-        sg_sputline(&b, "Protocol: Princeton");
+        const char* pname = (sig->protocol[0] != '\0') ? sig->protocol : "Princeton";
+        sg_sputs(&b, "Protocol: ");
+        sg_sputline(&b, pname);
         sg_sputs(&b, "Bit: ");
         sg_sputu(&b, (unsigned long)sig->bit);
         sg_sputc(&b, '\n');
@@ -1310,9 +1333,12 @@ static size_t sg_serialize_sig(const triada_subghz_signal_t* sig, char* out, siz
             }
         }
         sg_sputc(&b, '\n');
-        sg_sputs(&b, "TE: ");
-        sg_sputu(&b, (unsigned long)sig->te);
-        sg_sputc(&b, '\n');
+        /* Flipper writes TE only for protocols that need it (Princeton). */
+        if (strcmp(pname, "Princeton") == 0) {
+            sg_sputs(&b, "TE: ");
+            sg_sputu(&b, (unsigned long)sig->te);
+            sg_sputc(&b, '\n');
+        }
     }
 
     if (b.truncated) {
@@ -1339,11 +1365,10 @@ size_t triada_subghz_sub_serialize(const triada_subghz_signal_t* sig, char* out,
             return 0;
         }
     } else {
-        if (sig->protocol[0] != '\0' && strcmp(sig->protocol, "Princeton") != 0) {
-            return 0; /* only Princeton key files are supported for output */
-        }
-        if (sig->bit == 0u) {
-            return 0;
+        sg_proto_id_t pid =
+            (sig->protocol[0] != '\0') ? sg_proto_by_name(sig->protocol) : SG_PROTO_PRINCETON;
+        if (pid == SG_PROTO_UNKNOWN || !sg_proto_bits_ok(pid, sig->bit)) {
+            return 0; /* only supported static key files can be written */
         }
     }
     /* Size pass: out == NULL only counts bytes. */
@@ -1351,4 +1376,487 @@ size_t triada_subghz_sub_serialize(const triada_subghz_signal_t* sig, char* out,
         return sg_serialize_sig(sig, NULL, 0u);
     }
     return sg_serialize_sig(sig, out, cap);
+}
+
+/* ------------------------------------------------------------------ */
+/* OOK signal analyzer (PT2262/EV1527-style PWM detection)              */
+/* ------------------------------------------------------------------ */
+
+/* Durations are accepted within +-40% of their nominal width; the band
+ * helper tests nominal*lo10/10 .. nominal*hi10/10 us (no overflow: d and
+ * te are <= 65535 and the multipliers are <= 420). */
+#define SG_ANZ_MIN_BITS 8u   /* shortest frame counted as a plausible decode */
+#define SG_ANZ_MAX_BITS 32u  /* maximum bits decoded per frame */
+#define SG_ANZ_CAND_CAP 192u /* TE candidate samples kept per cluster */
+
+static bool sg_anz_band(uint16_t d, uint32_t te, uint32_t lo10, uint32_t hi10) {
+    uint32_t x = (uint32_t)d * 10u;
+    return x >= te * lo10 && x <= te * hi10;
+}
+
+/* Level of duration element i (0 = low / carrier off). */
+static uint8_t sg_anz_level(uint8_t first_level, size_t i) {
+    return (uint8_t)((first_level ^ (i & 1u)) & 1u);
+}
+
+/* Canonical pilot: HIGH ~1*TE followed by LOW ~30*TE (ratio band 18..42). */
+static bool sg_anz_pilot_a(const uint16_t* d, size_t count, uint8_t fl, size_t i, uint32_t te) {
+    return i + 1u < count && sg_anz_level(fl, i) == 1u &&
+           sg_anz_band(d[i], te, 6u, 14u) && sg_anz_level(fl, i + 1u) == 0u &&
+           sg_anz_band(d[i + 1u], te, 180u, 420u);
+}
+
+/* Inverted pilot (marks/spaces swapped): HIGH ~30*TE. The preceding LOW
+ * ~TE pulse may be merged into the leading idle gap, so it is not checked;
+ * the 18..42 band cannot match plain TE/3*TE bit pulses. */
+static bool sg_anz_pilot_b(const uint16_t* d, size_t count, uint8_t fl, size_t i, uint32_t te) {
+    return i < count && sg_anz_level(fl, i) == 1u && sg_anz_band(d[i], te, 180u, 420u);
+}
+
+/* Could (d[p], d[p+1]) be a canonical bit pair (HIGH TE/3*TE + LOW TE/3*TE,
+ * both halves strictly pulse-width sized, no merged gap)? */
+static bool sg_anz_bitpair_a(const uint16_t* d, size_t count, uint8_t fl, size_t p, uint32_t te) {
+    return p + 1u < count && sg_anz_level(fl, p) == 1u &&
+           (sg_anz_band(d[p], te, 6u, 14u) || sg_anz_band(d[p], te, 18u, 42u)) &&
+           sg_anz_level(fl, p + 1u) == 0u &&
+           (sg_anz_band(d[p + 1u], te, 6u, 14u) || sg_anz_band(d[p + 1u], te, 18u, 42u));
+}
+
+typedef struct {
+    uint32_t key;
+    uint8_t bits;
+    uint8_t ratio;
+    size_t next;
+    bool complete;
+} sg_anz_frame_t;
+
+/* Decode the PWM frame anchored at the pilot index `pilot` (canonical: the
+ * pair (pilot, pilot+1), bits start at pilot+2; inverted: the single HIGH
+ * at `pilot`, bits start at pilot+1). Bits are packed MSB-first; decoding
+ * stops at the next frame's pilot, on junk widths, at the end of data or
+ * after 32 bits. Known wart: a stream that ends exactly with a pilot pair
+ * gains one phantom bit (indistinguishable from a final bit whose LOW
+ * merged with the capture gap). */
+static void sg_anz_decode(const uint16_t* d, size_t count, uint8_t fl, size_t pilot,
+                          uint32_t te, bool swap, sg_anz_frame_t* fr) {
+    size_t p = pilot + (swap ? 1u : 2u);
+    uint32_t key = 0;
+    uint8_t nbits = 0;
+    if (swap) {
+        fr->ratio = 0u;
+        if (pilot >= 1u && sg_anz_level(fl, pilot - 1u) == 0u) {
+            uint32_t r = ((uint32_t)d[pilot - 1u] + te / 2u) / te;
+            fr->ratio = (r > 255u) ? 255u : (uint8_t)r;
+        }
+    } else {
+        uint32_t r = ((uint32_t)d[pilot + 1u] + te / 2u) / te;
+        fr->ratio = (r > 255u) ? 255u : (uint8_t)r;
+    }
+    for (;;) {
+        uint8_t bit;
+        if (!swap) {
+            if (sg_anz_pilot_a(d, count, fl, p, te)) {
+                /* A pilot-shaped pair whose LOW is gap-sized can also be the
+                 * final bit pair with its LOW merged into the frame gap
+                 * (25..27*TE vs the pilot's 30*TE). Look ahead: a pilot-
+                 * shaped successor means this pair was the final bit and the
+                 * frame ends here (count it); a bit-shaped successor means
+                 * this really is the next frame's pilot (stop without
+                 * counting); junk/EOF means it was the final bit as well. */
+                bool ambiguous = sg_anz_band(d[p], te, 6u, 14u) &&
+                                 sg_anz_band(d[p + 1u], te, 180u, 420u);
+                if (!ambiguous) {
+                    break;
+                }
+                bool next_pilot = sg_anz_pilot_a(d, count, fl, p + 2u, te);
+                bool next_bit = sg_anz_bitpair_a(d, count, fl, p + 2u, te);
+                if (!next_pilot && next_bit) {
+                    break;
+                }
+                /* merged final bit: HIGH is TE-width -> bit 0 */
+                key = (key << 1) | 0u;
+                nbits++;
+                p += 2u;
+                break;
+            }
+            if (p + 1u >= count || sg_anz_level(fl, p) != 1u) {
+                break;
+            }
+            if (sg_anz_band(d[p], te, 6u, 14u)) {
+                bit = 0u;
+            } else if (sg_anz_band(d[p], te, 18u, 42u)) {
+                bit = 1u;
+            } else {
+                break;
+            }
+            /* LOW half: TE (bit 1), 3*TE (bit 0) or the inter-frame gap
+             * merged into the last bit's low (25..27*TE) - all consumed. */
+            if (sg_anz_level(fl, p + 1u) != 0u || !sg_anz_band(d[p + 1u], te, 6u, 400u)) {
+                break;
+            }
+        } else {
+            if (sg_anz_pilot_b(d, count, fl, p, te)) {
+                break;
+            }
+            if (p + 1u < count && sg_anz_pilot_b(d, count, fl, p + 1u, te)) {
+                /* the pair's HIGH is gap-sized: either the next frame's
+                 * pilot or the final bit with its HIGH merged into the gap */
+                bool boundary_bit = sg_anz_level(fl, p) == 0u && sg_anz_level(fl, p + 1u) == 1u &&
+                                    (sg_anz_band(d[p], te, 6u, 14u) ||
+                                     sg_anz_band(d[p], te, 18u, 42u)) &&
+                                    sg_anz_band(d[p + 1u], te, 180u, 420u);
+                if (!boundary_bit) {
+                    break;
+                }
+            }
+            if (p + 1u >= count || sg_anz_level(fl, p) != 0u) {
+                break;
+            }
+            if (sg_anz_band(d[p], te, 6u, 14u)) {
+                bit = 0u;
+            } else if (sg_anz_band(d[p], te, 18u, 42u)) {
+                bit = 1u;
+            } else {
+                break;
+            }
+            if (sg_anz_level(fl, p + 1u) != 1u) {
+                break;
+            }
+            if (sg_anz_band(d[p + 1u], te, 6u, 42u)) {
+                /* normal pulse-width HIGH half */
+            } else if (sg_anz_band(d[p + 1u], te, 180u, 420u)) {
+                /* merged final bit: count it, the frame ends here */
+                key = (key << 1) | bit;
+                nbits++;
+                p += 2u;
+                break;
+            } else {
+                break;
+            }
+        }
+        key = (key << 1) | bit;
+        nbits++;
+        p += 2u;
+        if (nbits >= SG_ANZ_MAX_BITS) {
+            break;
+        }
+    }
+    fr->key = key;
+    fr->bits = nbits;
+    fr->next = p;
+    fr->complete = (nbits >= SG_ANZ_MIN_BITS);
+}
+
+/* One decode pass over the whole capture: scan for pilots, decode frames,
+ * count repeats of the first decoded frame. Fills out on success. */
+static bool sg_anz_pass(const uint16_t* d, size_t count, uint8_t fl, uint32_t te, bool swap,
+                        triada_subghz_analysis_t* out) {
+    size_t i = 0;
+    bool have = false;
+    uint32_t key0 = 0;
+    uint8_t bits0 = 0;
+    uint8_t ratio0 = 0;
+    uint8_t repeats = 0;
+    while (i < count) {
+        bool pilot = swap ? sg_anz_pilot_b(d, count, fl, i, te)
+                          : sg_anz_pilot_a(d, count, fl, i, te);
+        if (!pilot) {
+            i++;
+            continue;
+        }
+        sg_anz_frame_t fr;
+        sg_anz_decode(d, count, fl, i, te, swap, &fr);
+        if (fr.complete) {
+            if (!have) {
+                have = true;
+                key0 = fr.key;
+                bits0 = fr.bits;
+                ratio0 = fr.ratio;
+                repeats = 1u;
+            } else if (fr.key == key0 && fr.bits == bits0 && repeats < 255u) {
+                repeats++;
+            }
+            i = fr.next;
+        } else {
+            i += 2u; /* rescan just past this (probably false) pilot */
+        }
+    }
+    if (!have || bits0 < SG_ANZ_MIN_BITS) {
+        return false;
+    }
+    out->valid = true;
+    out->key = key0;
+    out->bit_count = bits0;
+    out->te_us = (te > 65535u) ? 65535u : (uint16_t)te;
+    out->repeats = repeats;
+    out->sync_ratio = ratio0;
+    out->inverted = swap;
+    if (bits0 == 24u && ratio0 >= 24u && ratio0 <= 36u) {
+        strcpy(out->protocol, "Princeton");
+    } else {
+        strcpy(out->protocol, "PWM");
+    }
+    return true;
+}
+
+/* Median of a small sample (insertion sort; n <= SG_ANZ_CAND_CAP). */
+static uint16_t sg_anz_median(uint16_t* a, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        uint16_t v = a[i];
+        size_t j = i;
+        while (j > 0u && a[j - 1u] > v) {
+            a[j] = a[j - 1u];
+            j--;
+        }
+        a[j] = v;
+    }
+    return a[n / 2u];
+}
+
+void triada_subghz_analysis_init(triada_subghz_analysis_t* out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    strcpy(out->protocol, "Unknown");
+}
+
+bool triada_subghz_analyze(const uint16_t* durations_us, size_t count, uint8_t first_level,
+                           triada_subghz_analysis_t* out) {
+    if (out == NULL) {
+        return false;
+    }
+    triada_subghz_analysis_init(out);
+    if (durations_us == NULL || count == 0u) {
+        return false;
+    }
+    out->pulses = (count > 65535u) ? 65535u : (uint16_t)count;
+
+    /* TE candidates from HIGH-level widths: the smallest widths cluster
+     * around TE, the next cluster around 3*TE (its median / 3 is a second
+     * candidate), min/3 covers keys whose HIGH side has no TE-width pulse
+     * (e.g. inverted all-zero keys where the smallest HIGH is 3*TE). */
+    uint16_t buf1[SG_ANZ_CAND_CAP];
+    uint16_t buf2[SG_ANZ_CAND_CAP];
+    size_t n1 = 0;
+    size_t n2 = 0;
+    uint32_t min_high = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint16_t v = durations_us[i];
+        if (v == 0u || sg_anz_level(first_level, i) != 1u) {
+            continue;
+        }
+        if (min_high == 0u || (uint32_t)v < min_high) {
+            min_high = v;
+        }
+    }
+    if (min_high == 0u) {
+        return false; /* nothing ever transmits */
+    }
+    uint32_t thr1 = min_high * 2u;
+    uint32_t thr2 = min_high * 6u;
+    for (size_t i = 0; i < count; i++) {
+        uint16_t v = durations_us[i];
+        if (v == 0u || sg_anz_level(first_level, i) != 1u) {
+            continue;
+        }
+        uint32_t v32 = v;
+        if (v32 <= thr1) {
+            if (n1 < SG_ANZ_CAND_CAP) {
+                buf1[n1++] = v;
+            }
+        } else if (v32 <= thr2) {
+            if (n2 < SG_ANZ_CAND_CAP) {
+                buf2[n2++] = v;
+            }
+        }
+    }
+    uint32_t cands[4];
+    size_t ncand = 0;
+    if (n1 > 0u) {
+        cands[ncand++] = sg_anz_median(buf1, n1);
+    }
+    if (n2 > 0u) {
+        cands[ncand++] = ((uint32_t)sg_anz_median(buf2, n2) + 1u) / 3u;
+    }
+    cands[ncand++] = min_high;
+    if (min_high >= 3u) {
+        cands[ncand++] = min_high / 3u;
+    }
+    /* Dedupe candidates within +-10% and try the plain polarity first, then
+     * the inverted one (plain Princeton/PWM signals always decode plain). */
+    uint32_t uniq[4];
+    size_t nu = 0;
+    for (size_t i = 0; i < ncand; i++) {
+        uint32_t v = cands[i];
+        if (v == 0u) {
+            continue;
+        }
+        bool dup = false;
+        for (size_t j = 0; j < nu; j++) {
+            uint32_t x = v * 10u;
+            if (x >= uniq[j] * 9u && x <= uniq[j] * 11u) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && nu < 4u) {
+            uniq[nu++] = v;
+        }
+    }
+    /* Static protocol pack first (CAME / Nice FLO / GateTX / Linear): their
+     * 2T/3T frames with LOW-first bit pairs could otherwise be half-matched
+     * by the generic PWM pass below. */
+    if (sg_proto_analyze(durations_us, count, first_level, out)) {
+        return true;
+    }
+    for (size_t k = 0; k < nu; k++) {
+        if (sg_anz_pass(durations_us, count, first_level, uniq[k], false, out)) {
+            return true;
+        }
+    }
+    for (size_t k = 0; k < nu; k++) {
+        if (sg_anz_pass(durations_us, count, first_level, uniq[k], true, out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* PWM frame builder + key brute force                                  */
+/* ------------------------------------------------------------------ */
+
+size_t triada_subghz_pwm_build(uint32_t key, uint8_t bits, uint16_t te, uint16_t* out,
+                               size_t cap) {
+    if (out == NULL || bits == 0u || bits > 32u || te == 0u) {
+        return 0;
+    }
+    if ((uint32_t)te * 30u > 65535u) {
+        return 0; /* every duration must fit uint16_t */
+    }
+    size_t need = 3u + 2u * (size_t)bits;
+    if (cap < need) {
+        return 0;
+    }
+    uint32_t k = (bits >= 32u) ? key : (key & ((1u << bits) - 1u));
+    size_t n = 0;
+    out[n++] = (uint16_t)((uint32_t)te * 24u); /* low gap */
+    out[n++] = te;                             /* pilot HIGH */
+    out[n++] = (uint16_t)((uint32_t)te * 30u); /* pilot LOW */
+    for (int i = (int)bits - 1; i >= 0; i--) {
+        if (((k >> (uint32_t)i) & 1u) != 0u) {
+            out[n++] = (uint16_t)((uint32_t)te * 3u);
+            out[n++] = te;
+        } else {
+            out[n++] = te;
+            out[n++] = (uint16_t)((uint32_t)te * 3u);
+        }
+    }
+    return n;
+}
+
+/* Single global engine instance: the UI drives it step-by-step, so there
+ * is never more than one brute-force session in flight. */
+static struct {
+    bool running;
+    uint32_t freq_hz;
+    uint16_t te_us;
+    uint8_t bits;
+    uint8_t repeats;
+    uint32_t cur;     /* next key to transmit */
+    uint32_t end;     /* last key (inclusive) */
+    uint32_t tried;   /* frames actually transmitted */
+    uint32_t total;   /* keys in the masked range */
+    uint32_t current; /* last key transmitted */
+} sg_brute;
+
+bool triada_subghz_brute_start(triada_subghz_t* dev, const triada_subghz_brute_cfg_t* cfg) {
+    if (!sg_valid(dev) || cfg == NULL) {
+        return false;
+    }
+    if (cfg->bits == 0u || cfg->bits > 32u || cfg->te_us == 0u) {
+        return false;
+    }
+    if ((uint32_t)cfg->te_us * 30u > 65535u) {
+        return false;
+    }
+    uint32_t mask = (cfg->bits >= 32u) ? 0xFFFFFFFFu : ((1u << cfg->bits) - 1u);
+    uint32_t start = cfg->start_key & mask;
+    uint32_t end = cfg->end_key & mask;
+    if (start > end) {
+        return false;
+    }
+    if (!triada_subghz_set_frequency(dev, cfg->freq_hz)) {
+        return false;
+    }
+    uint8_t repeats = cfg->repeats;
+    if (repeats < 1u) {
+        repeats = 1u;
+    }
+    if (repeats > 10u) {
+        repeats = 10u;
+    }
+    uint64_t total = (uint64_t)end - (uint64_t)start + 1u;
+    sg_brute.running = true;
+    sg_brute.freq_hz = cfg->freq_hz;
+    sg_brute.te_us = cfg->te_us;
+    sg_brute.bits = cfg->bits;
+    sg_brute.repeats = repeats;
+    sg_brute.cur = start;
+    sg_brute.end = end;
+    sg_brute.tried = 0;
+    sg_brute.total = (total > (uint64_t)0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)total;
+    sg_brute.current = start;
+    return true;
+}
+
+bool triada_subghz_brute_step(triada_subghz_t* dev) {
+    if (dev == NULL || !sg_brute.running) {
+        return false;
+    }
+    uint16_t frame[3u + 2u * 32u];
+    size_t n = triada_subghz_pwm_build(sg_brute.cur, sg_brute.bits, sg_brute.te_us, frame,
+                                       sizeof(frame) / sizeof(frame[0]));
+    if (n == 0u) { /* unreachable after start validation; stop safely */
+        sg_brute.running = false;
+        return false;
+    }
+    bool sent = triada_subghz_replay(dev, frame, n, sg_brute.freq_hz, sg_brute.repeats);
+    if (sent) {
+        sg_brute.tried++;
+        sg_brute.current = sg_brute.cur;
+    }
+    bool last = (sg_brute.cur == sg_brute.end);
+    if (last) {
+        sg_brute.running = false;
+    } else {
+        sg_brute.cur++;
+    }
+    return !last;
+}
+
+void triada_subghz_brute_stop(triada_subghz_t* dev) {
+    (void)dev;
+    sg_brute.running = false;
+}
+
+bool triada_subghz_brute_running(const triada_subghz_t* dev) {
+    (void)dev;
+    return sg_brute.running;
+}
+
+uint32_t triada_subghz_brute_tried(const triada_subghz_t* dev) {
+    (void)dev;
+    return sg_brute.tried;
+}
+
+uint32_t triada_subghz_brute_total(const triada_subghz_t* dev) {
+    (void)dev;
+    return sg_brute.total;
+}
+
+uint32_t triada_subghz_brute_current(const triada_subghz_t* dev) {
+    (void)dev;
+    return sg_brute.current;
 }

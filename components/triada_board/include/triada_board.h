@@ -60,10 +60,13 @@ void triada_board_factory_reset(void);
 /* Self-test report (newline separated, "OK"/"FAIL" markers for colouring). */
 void triada_board_self_test(char* out, size_t cap);
 
-/* Idle handling: dim backlight after dim_sec, light sleep after sleep_sec.
- * Any key press wakes the device. Returns true when woken from sleep. */
+/* Idle handling: dim backlight after dim_sec, deep sleep after sleep_sec.
+ * Any key press wakes the dimmed display; from deep sleep UP wakes the chip. */
 void triada_board_activity(void);
 bool triada_board_idle_tick(const TriadaSettings* s);
+
+/* Enter deep sleep immediately (wake key: UP). Does not return. */
+void triada_board_sleep_now(void);
 
 /* SPI transports for backend components (shared SPI2 bus, hardware CS). */
 bool triada_board_nrf24_spi_txrx(void* ctx, const uint8_t* tx, uint8_t* rx, size_t len);

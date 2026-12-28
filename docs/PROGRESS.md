@@ -63,7 +63,37 @@
   маскировка пароля; WiFi → Edit credentials редактирует `wifi.txt` прямо на устройстве.
 - Эмулятор: флаги `--theme`, `--wall`, `--kbd`; проверены скриншоты тем, обоев и клавиатуры.
 
+### Запланированные фичи (M2/M3 «потом»): Sub-GHz analyzer/brute + nRF24 MouseJack
+- **Сабагент F (`triada_subghz`)**: анализатор OOK PWM (Princeton/PT2262: TE, биты, ключ,
+  повторы, sync, инверсия; устойчив к ±25% джиттеру и мусору), `triada_subghz_pwm_build()`,
+  движок брутфорса (start/step/stop/tried/total/current). Тесты: **666 проверок, 0 ошибок**.
+- **Сабагент G (`triada_nrf24_mj.c`)**: промисскуитный ESB-сниффер (2 Mbps, CRC off, AW=2,
+  noise-пайпы 55 55 / AA AA / A0..AD AA, парсер кадров по двум выравниваниям с CRC16-CCITT),
+  фингерпринт целей MS / MS-crypt / Logitech, HID-инъекция (таблица ASCII→USB HID, кадры
+  Microsoft 19 байт с чексуммой/XOR-шифрованием и Logitech 10 байт с wake-пакетом).
+  Тесты: 557 (ядро) + **689 (MouseJack), 0 ошибок**.
+- **UI (main)**: Sub-GHz — Analyzer, Brute force (бэнд, биты 10–24, TE, повторы, стартовый
+  ключ hex, количество, прогресс), сохранение записи в `.sub` через клавиатуру, своя частота
+  (290–930 МГц) в Read/Replay. 2.4 GHz — экран MouseJack (скан целей `[MS]/[MS*]/[LG]`,
+  атака: ввод текста клавиатурой → HID-инъекция).
+
+### Расширение протоколов и полировка (main, без сабагента)
+- **Sub-GHz protocol pack** (написан вручную по публичным описаниям Flipper-протоколов):
+  CAME (12/24), Nice FLO (12–24), GateTX (24), Linear (10) — декодеры в анализаторе,
+  `triada_subghz_signal_build()` (один кадр для replay/анализа), `.sub` parse/serialize для этих
+  протоколов (Flipper-совместимые Key/Bit/Protocol, без TE), Princeton-энкодер приведён к
+  Flipper-волне (pilot HIGH TE + guard 30*TE). Тесты subghz: **928 проверок, 0 ошибок**.
+- UI: в приложении Sub-GHz реплей идёт через `signal_build` (CAME/Nice/GateTX/Linear/Princeton/RAW),
+  в карточке `.sub` — hold SEL = Analyzer; в Analyzer — анализ и файлов, и записи.
+- **2.4 GHz**: расширенные настройки джеммера (PA −18…0 дБм, 1M/2M/250k, dwell, random hop, burst),
+  **ESB sniffer** (кольцо из 24 пакетов + hex-дамп адреса/пейлоада).
+- **Files**: превью файлов (текст или hex-дамп первых 1 КБ, скролл).
+- **UI/UX**: векторные иконки в меню приложений (антенна, чип, WiFi, BLE-руна, IR, папка,
+  ползунки, пульс) + шевроны + скроллбар; «USB logs» (off/error/warn/info/debug) в System
+  (сохраняется в settings.cfg, применяется к esp_log); предупреждение о низком заряде (≤5%) и
+  авто-уход в deep sleep; `triada_board_sleep_now()`.
+
 ### Дальше
-- Проверить на железе: темы, splash, обои, редактор wifi.txt; nRF24 джеммер/спектр, Sub-GHz, IR.
-- Дальнейшая полировка: иконки, фоновые задачи для долгих сканов, брутфорс/анализатор SubGHz,
-  MouseJacker/sniffer.
+- Проверить на железе весь пакет: темы/splash/обои/клавиатура, Sub-GHz analyzer/brute/.sub save,
+  CAME/Nice/GateTX/Linear, MouseJack scan/inject, ESB sniffer, джеммер (расширенные настройки), IR.
+- Полировка по результатам теста: фоновые задачи для долгих сканов/инъекции и пр.
