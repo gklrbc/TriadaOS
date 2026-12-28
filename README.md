@@ -14,7 +14,8 @@ press Reset while holding UP.
   toasts, on-screen keyboard, smooth transitions.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
-- **Sub-GHz (CC1101)**: RSSI spectrum, record/replay OOK (custom frequency 290–930 MHz),
+- **Sub-GHz (CC1101)**: RSSI spectrum (64 points around the active frequency) with
+  **spectrogram/waterfall** view (SEL toggles Bars/WF), record/replay OOK (290–930 MHz),
   save captured signals as Flipper `.sub` (RAW / static protocols), on-device protocol analyzer
   (Princeton/PWM, CAME 12/24, Nice FLO, GateTX, Linear: TE, bits, key, repeats, inverted polarity),
   PWM brute force (bits, TE, start key, count, repeats), `.sub` browser/replay + analyze from file
@@ -51,9 +52,10 @@ press Reset while holding UP.
 - **Themes** (System → Theme, saved in `settings.cfg`): `dark-blue`, `neon-purple`, `matrix`
   (square corners), `sunset`, `ice`, `crimson`. The whole UI — desktop, menus, apps, boot splash —
   follows the theme; adding one is a single struct in `triada_ui_theme.c`.
-- **Wallpaper**: put a 320x170 RGB565 raw at `/triadaos/wall.raw` (the firmware pre-dims it so the
-  clock and widgets stay readable). `tools/wallpaper/make_wall.py` converts any image, or builds the
-  built-in design: `python make_wall.py --default --out wall.raw` / `python make_wall.py photo.jpg`.
+- **Wallpaper** (optional): default desktop is a flat theme background with clock, date and a framed
+  pixel logo. Put a 320x170 RGB565 raw at `/triadaos/wall.raw` for your own picture (the firmware
+  pre-dims it so text stays readable). `tools/wallpaper/make_wall.py` converts any image, or builds a
+  minimal grid design: `python make_wall.py --default --out wall.raw` / `python make_wall.py photo.jpg`.
 - **Boot splash**: animated logo spin-up + progress bar in the active theme.
 - **On-device keyboard**: WiFi → Edit credentials writes `wifi.txt` to the SD card without a PC.
 

@@ -123,14 +123,15 @@ static void cycle_system_value(TriadaUi* ui, int delta) {
     switch((SystemItem)sel) {
     case SYS_THEME: {
         size_t n = 0;
-        const TriadaTheme* list = triada_theme_list(&n);
+        const TriadaTheme* const* list = triada_theme_list(&n);
+        if(n == 0) return;
         int idx = 0;
         for(size_t i = 0; i < n; i++) {
-            if(ui->th && strcmp(list[i].name, ui->th->name) == 0) idx = (int)i;
+            if(ui->th && strcmp(list[i]->name, ui->th->name) == 0) idx = (int)i;
         }
         idx = (idx + delta + (int)n) % (int)n;
-        ui->th = &list[idx];
-        snprintf(s->theme, sizeof(s->theme), "%s", list[idx].name);
+        ui->th = list[idx];
+        snprintf(s->theme, sizeof(s->theme), "%s", list[idx]->name);
         break;
     }
     case SYS_BRIGHTNESS: {

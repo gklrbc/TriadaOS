@@ -56,9 +56,10 @@ extern const TriadaTheme triada_theme_ice;
 extern const TriadaTheme triada_theme_crimson;
 
 /* Built-in theme packs. by_name returns the default (dark-blue) for NULL or an
- * unknown name. list returns the array of all themes in menu order. */
+ * unknown name. list returns the array of pointers to all themes in menu order
+ * (count receives the number of entries). */
 const TriadaTheme* triada_theme_by_name(const char* name);
-const TriadaTheme* triada_theme_list(size_t* count);
+const TriadaTheme* const* triada_theme_list(size_t* count);
 
 #ifdef __cplusplus
 }

@@ -135,9 +135,9 @@ void ui_list_draw(
     void* ctx);
 
 /* ---- shared artwork (triada_ui_art.c) ---- */
-/* Triada emblem: orbiting arc segments around a T monogram. radius is the
- * outer ring radius in pixels (24.5 matches the desktop logo). */
-void ui_draw_emblem(TriadaCanvas* c, const TriadaTheme* th, int cx, int cy, float rot, float radius);
+/* Framed pixel "T" logo: 22x22 units scaled by `scale` pixels per unit. */
+void ui_draw_pixel_logo(TriadaCanvas* c, int x, int y, int scale, uint16_t frame_col,
+                        uint16_t glyph_col);
 
 /* ---- on-screen keyboard / text prompt ---- */
 typedef void (*UiTextDoneFn)(TriadaUi* ui, const char* text, void* ctx);

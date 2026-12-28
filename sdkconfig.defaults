@@ -36,6 +36,15 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # No PHY calibration data stored in NVS (avoids flash stalls with PSRAM/BT).
 CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=n
 
+# Long file names on FAT: settings, .sub/.ir files and Flipper-style names
+# need more than 8.3 (without LFN, fopen(..., "wb") on long names fails).
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+
+# SNTP: pool.ntp.org plus numeric fallbacks (work even if DNS is broken).
+CONFIG_LWIP_SNTP_MAX_SERVERS=3
+CONFIG_LWIP_SNTP_STARTUP_DELAY=n
+
 # WiFi + BLE backends: credentials live on SD; no NVS caching of WiFi config.
 CONFIG_ESP_WIFI_NVS_ENABLED=n
 CONFIG_BT_ENABLED=y

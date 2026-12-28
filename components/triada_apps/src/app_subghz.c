@@ -72,6 +72,12 @@ static uint32_t sg_band_freq(triada_subghz_band_t band) {
     return c ? c : 433920000u;
 }
 
+static uint32_t s_custom_freq_hz; /* 0 = band default */
+
+static uint32_t sg_effective_freq(void) {
+    return s_custom_freq_hz ? s_custom_freq_hz : sg_band_freq(s_band);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Replay helpers                                                            */
 /* ------------------------------------------------------------------------- */
@@ -241,17 +247,26 @@ static TriadaScreen k_sg_menu = {
 };
 
 /* ------------------------------------------------------------------------- */
-/* Spectrum                                                                  */
+/* Spectrum: 64 RSSI points around the active frequency + spectrogram        */
 /* ------------------------------------------------------------------------- */
+
+#define SG_WF_ROWS 40
 
 static int8_t s_spec_dbm[SG_SPEC_POINTS];
 static float s_spec_hold[SG_SPEC_POINTS];
 static uint32_t s_spec_last_ms;
+static uint8_t s_wf[SG_WF_ROWS][SG_SPEC_POINTS];
+static int s_wf_head;
+static int s_spec_mode; /* 0 = bars, 1 = spectrogram */
+static int s_spec_peak_dbm;
 
 static void sg_spec_reset(void) {
     memset(s_spec_dbm, -100, sizeof(s_spec_dbm));
     for(int i = 0; i < SG_SPEC_POINTS; i++) s_spec_hold[i] = 0.0f;
+    memset(s_wf, 0, sizeof(s_wf));
+    s_wf_head = 0;
     s_spec_last_ms = 0;
+    s_spec_peak_dbm = -100;
 }
 
 static void sg_spectrum_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -260,36 +275,74 @@ static void sg_spectrum_enter(TriadaScreen* scr, TriadaUi* ui) {
     if(s_dev_ready) {
         triada_subghz_set_band(&s_dev, s_band);
         triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
+        s_dev.settle_us = 900; /* covers IDLE->RX autocal (~700 us) per point */
     }
     sg_spec_reset();
     ui->dirty = true;
 }
 
+/* Scan window: +/- 1.5 MHz around the active frequency (band centre or the
+ * custom frequency from Read/Replay), 64 points at ~48 kHz spacing so an
+ * OOK remote lights up several adjacent columns. */
+static void sg_spec_window(uint32_t* lo, uint32_t* hi) {
+    uint32_t center = sg_effective_freq();
+    const uint32_t half = 1500000u;
+    uint32_t a = center > half ? center - half : 290000000u;
+    uint32_t b = center + half;
+    if(a < 290000000u) a = 290000000u;
+    if(b > 930000000u) b = 930000000u;
+    *lo = a;
+    *hi = b;
+}
+
+static uint16_t sg_wf_color(const TriadaTheme* th, uint8_t v) {
+    if(v == 0) return th->bg;
+    if(v <= 4) return gfx_mix(th->bg, th->accent_lo, (uint8_t)(v * 63u));
+    if(v <= 8) return gfx_mix(th->accent_lo, th->accent, (uint8_t)((v - 4) * 63u));
+    if(v <= 12) return gfx_mix(th->accent, th->accent_hi, (uint8_t)((v - 8) * 63u));
+    return gfx_mix(th->accent_hi, th->text, (uint8_t)((v - 12) * 84u));
+}
+
 static void sg_spec_do_scan(void) {
     uint32_t lo = 0, hi = 0;
-    triada_subghz_band_range_hz(s_band, &lo, &hi);
+    sg_spec_window(&lo, &hi);
     if(hi <= lo) return;
     uint32_t step = (hi - lo) / (SG_SPEC_POINTS - 1);
     if(step < 1000u) step = 1000u;
     int8_t tmp[SG_SPEC_POINTS];
     memset(tmp, -110, sizeof(tmp));
     size_t n = triada_subghz_spectrum_scan(&s_dev, lo, hi, step, tmp, SG_SPEC_POINTS);
+    if(n == 0) return;
+
+    int peak = -100;
     for(int i = 0; i < SG_SPEC_POINTS; i++) {
         int8_t v = (i < (int)n) ? tmp[i] : -100;
         s_spec_dbm[i] = v;
+        if((int)v > peak) peak = (int)v;
         float f = ((float)v + 100.0f) / 70.0f; /* -100..-30 dBm -> 0..1 */
         if(f < 0.0f) f = 0.0f;
         if(f > 1.0f) f = 1.0f;
         if(f >= s_spec_hold[i]) s_spec_hold[i] = f;
         else s_spec_hold[i] += (f - s_spec_hold[i]) * 0.35f;
     }
+    if(peak > s_spec_peak_dbm || (s_spec_last_ms == 0)) s_spec_peak_dbm = peak;
+
+    /* push a spectrogram column */
+    uint8_t* row = s_wf[s_wf_head];
+    for(int i = 0; i < SG_SPEC_POINTS; i++) {
+        int v = ((int)s_spec_dbm[i] + 100) * 3 / 14; /* -100..-30 -> 0..15 */
+        if(v < 0) v = 0;
+        if(v > 15) v = 15;
+        row[i] = (uint8_t)v;
+    }
+    s_wf_head = (s_wf_head + 1) % SG_WF_ROWS;
 }
 
 static bool sg_spectrum_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     (void)scr;
     (void)ui;
     if(!s_dev_ready) return false;
-    if(s_spec_last_ms != 0 && (now_ms - s_spec_last_ms) < 150u) return false;
+    if(s_spec_last_ms != 0 && (now_ms - s_spec_last_ms) < 130u) return false;
     s_spec_last_ms = now_ms;
     sg_spec_do_scan();
     return true;
@@ -298,8 +351,9 @@ static bool sg_spectrum_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
 static bool sg_spectrum_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
     if(!s_dev_ready) return false;
-    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT && sg_band_cycle(-1) != s_band) {
+    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
         s_band = sg_band_cycle(-1);
+        s_custom_freq_hz = 0;
         triada_subghz_set_band(&s_dev, s_band);
         sg_spec_reset();
         ui->dirty = true;
@@ -307,8 +361,14 @@ static bool sg_spectrum_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tr
     }
     if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
         s_band = sg_band_cycle(+1);
+        s_custom_freq_hz = 0;
         triada_subghz_set_band(&s_dev, s_band);
         sg_spec_reset();
+        ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        s_spec_mode = !s_spec_mode;
         ui->dirty = true;
         return true;
     }
@@ -326,32 +386,61 @@ static void sg_spectrum_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         return;
     }
 
+    uint32_t lo = 0, hi = 0;
+    sg_spec_window(&lo, &hi);
     const int x0 = 8, span = 304;
+    const int top = r.y + 22; /* graph area top */
     const int bottom = r.y + 102;
-    const int max_h = 82;
-    gfx_hline(c, x0 - 2, bottom + 1, span + 4, th->border);
 
-    int peak_i = 0;
-    for(int i = 0; i < SG_SPEC_POINTS; i++) {
-        int x = x0 + i * span / SG_SPEC_POINTS;
-        int h = 2 + (int)(s_spec_hold[i] * (float)max_h + 0.5f);
-        uint16_t col = th->border;
-        if(s_spec_hold[i] > 0.85f) col = th->accent_hi;
-        else if(s_spec_hold[i] > 0.55f) col = th->accent;
-        else if(s_spec_hold[i] > 0.2f) col = th->accent_lo;
-        gfx_fill_rect(c, x, bottom - h, 4, h, col);
-        if(s_spec_dbm[i] > s_spec_dbm[peak_i]) peak_i = i;
+    /* header */
+    char head[48];
+    snprintf(head, sizeof(head), "%s  %.2f MHz", triada_subghz_band_name(s_band),
+             (double)sg_effective_freq() / 1000000.0);
+    gfx_text_clip(c, 8, r.y + 4, 210, head, th->font_text, th->accent_hi);
+    const char* mode = s_spec_mode ? "WF" : "BARS";
+    gfx_text(c, TRIADA_SCREEN_W - 8 - gfx_text_width(mode, th->font_text), r.y + 4, mode,
+             th->font_text, th->dim);
+
+    if(s_spec_mode == 0) {
+        /* bar graph (peak-hold decay) */
+        gfx_hline(c, x0 - 2, bottom + 1, span + 4, th->border);
+        for(int i = 0; i < SG_SPEC_POINTS; i++) {
+            int x = x0 + i * span / SG_SPEC_POINTS;
+            int nx = x0 + (i + 1) * span / SG_SPEC_POINTS;
+            int w = nx - x > 1 ? nx - x : 2;
+            int h = 2 + (int)(s_spec_hold[i] * (float)(bottom - top) + 0.5f);
+            uint16_t col = th->border;
+            if(s_spec_hold[i] > 0.85f) col = th->accent_hi;
+            else if(s_spec_hold[i] > 0.55f) col = th->accent;
+            else if(s_spec_hold[i] > 0.2f) col = th->accent_lo;
+            gfx_fill_rect(c, x, bottom - h, w, h, col);
+        }
+    } else {
+        /* spectrogram: newest line on top, history scrolls down */
+        int row_h_px = (bottom - top) / SG_WF_ROWS; /* 2 px */
+        int used_h = row_h_px * SG_WF_ROWS;
+        int ybase = top + ((bottom - top) - used_h) / 2;
+        gfx_fill_rect(c, x0 - 1, ybase - 1, span + 2, used_h + 2, th->border);
+        for(int row = 0; row < SG_WF_ROWS; row++) {
+            int idx = (s_wf_head - 1 - row + SG_WF_ROWS * 2) % SG_WF_ROWS;
+            const uint8_t* data = s_wf[idx];
+            int y = ybase + row * row_h_px;
+            for(int i = 0; i < SG_SPEC_POINTS; i++) {
+                int x = x0 + i * span / SG_SPEC_POINTS;
+                int nx = x0 + (i + 1) * span / SG_SPEC_POINTS;
+                gfx_fill_rect(c, x, y, nx - x, row_h_px, sg_wf_color(th, data[i]));
+            }
+        }
     }
 
-    uint32_t lo = 0, hi = 0;
-    triada_subghz_band_range_hz(s_band, &lo, &hi);
-    char ltxt[24], rtxt[24], ptxt[32];
+    /* footer scale */
+    char ltxt[24], rtxt[24], ptxt[24];
     snprintf(ltxt, sizeof(ltxt), "%.2f", (double)lo / 1000000.0);
     snprintf(rtxt, sizeof(rtxt), "%.2f MHz", (double)hi / 1000000.0);
-    snprintf(ptxt, sizeof(ptxt), "%s  peak %d dBm", triada_subghz_band_name(s_band),
-             (int)s_spec_dbm[peak_i]);
-    gfx_text(c, x0, r.y + 6, ptxt, th->font_text, th->accent_hi);
+    snprintf(ptxt, sizeof(ptxt), "peak %d dBm", s_spec_peak_dbm);
     gfx_text(c, x0, r.y + 111, ltxt, th->font_text, th->dim);
+    gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(ptxt, th->font_text)) / 2, r.y + 111, ptxt,
+             th->font_text, th->text);
     gfx_text(c, TRIADA_SCREEN_W - 8 - gfx_text_width(rtxt, th->font_text), r.y + 111, rtxt,
              th->font_text, th->dim);
 }
@@ -367,7 +456,7 @@ static const TriadaScreenOps k_sg_spectrum_ops = {
 static TriadaScreen k_sg_spectrum = {
     .ops = &k_sg_spectrum_ops,
     .title = "Sub-GHz spectrum",
-    .hints = "LEFT/RIGHT band   hold UP back",
+    .hints = "SEL bars/WF  LEFT/RIGHT band  hold UP back",
 };
 
 static TriadaScreen* sg_spectrum_screen(void) {
@@ -400,11 +489,6 @@ static bool s_rec_ovf;
 static uint32_t s_rec_poll_ms;
 static uint32_t s_rec_ui_ms;
 static uint32_t s_rec_freq;
-static uint32_t s_custom_freq_hz; /* 0 = band default */
-
-static uint32_t sg_effective_freq(void) {
-    return s_custom_freq_hz ? s_custom_freq_hz : sg_band_freq(s_band);
-}
 
 static void sg_freq_done(TriadaUi* ui, const char* text, void* ctx) {
     (void)ctx;

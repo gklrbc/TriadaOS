@@ -1,5 +1,6 @@
-/* Desktop screen: optional wallpaper, big clock, date, animated Triada emblem
- * logo, battery and SD widgets. */
+/* Desktop screen: flat typographic layout — big clock + date on the left,
+ * framed pixel logo on the right, thin battery / SD bars below. Optional
+ * user wallpaper (pre-dimmed by the platform) stays behind everything. */
 #include "triada_ui_internal.h"
 
 #include <stdio.h>
@@ -30,13 +31,20 @@ static bool desktop_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
     return false;
 }
 
+static void draw_bar(TriadaCanvas* c, int x, int y, int w, int h, int fill_pct, uint16_t bg,
+                     uint16_t fill) {
+    gfx_fill_rect(c, x, y, w, h, bg);
+    int fw = (w * (fill_pct < 0 ? 0 : (fill_pct > 100 ? 100 : fill_pct))) / 100;
+    if(fw > 0) gfx_fill_rect(c, x, y, fw, h, fill);
+}
+
 static void desktop_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     (void)scr;
     const TriadaTheme* th = ui->th;
     TriadaRect r = ui_content_rect(ui);
     const int W = TRIADA_SCREEN_W;
 
-    /* optional custom wallpaper (pre-dimmed 320x170 RGB565 from the platform) */
+    /* optional custom wallpaper, else plain theme background */
     const uint16_t* wall = ui->p.get_wallpaper ? ui->p.get_wallpaper(ui->p.ctx) : NULL;
     if(wall) {
         memcpy(c->fb, wall, (size_t)c->w * c->h * sizeof(uint16_t));
@@ -48,7 +56,7 @@ static void desktop_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     memset(&dt, 0, sizeof(dt));
     if(ui->p.get_datetime) ui->p.get_datetime(ui->p.ctx, &dt);
 
-    /* big clock */
+    /* clock */
     char clock[16];
     if(dt.valid)
         snprintf(clock, sizeof(clock), "%02d:%02d", dt.hour, dt.min);
@@ -65,71 +73,73 @@ static void desktop_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     } else {
         snprintf(date, sizeof(date), "waiting for time");
     }
-    gfx_text(c, 16, r.y + 56, date, th->font_text, th->dim);
+    gfx_text(c, 16, r.y + 58, date, th->font_text, th->dim);
 
-    /* animated logo: Triada emblem + wordmark */
+    /* framed pixel logo + wordmark (right) */
+    ui_draw_pixel_logo(c, 262, r.y + 8, 1, th->accent, th->text);
     {
-        float rot = ((float)ui_millis(ui) / 1000.0f) * 0.50f; /* ~12.5 s per turn */
-        ui_draw_emblem(c, th, 240, r.y + 31, rot, 24.5f);
         const char* brand = "TriadaOS";
-        int bw = gfx_text_width(brand, th->font_title);
-        gfx_text(c, 240 - bw / 2, r.y + 64, brand, th->font_title, th->text);
+        int bw = gfx_text_width(brand, th->font_text);
+        gfx_text(c, 273 - bw / 2, r.y + 40, brand, th->font_text, th->text);
     }
 
-    /* battery widget */
+    /* thin divider */
+    gfx_hline(c, 14, r.y + 82, W - 28, th->border);
+
+    /* battery block (flat text + thin bar) */
     {
         int pct = -1;
         float volts = 0.0f;
         bool charging = false;
         ui_get_battery(ui, &pct, &volts, &charging);
-        const int wx = 14, wy = r.y + 86, ww = 140, wh = 34;
-        gfx_fill_round_rect(c, wx, wy, ww, wh, th->radius, th->surface);
-        gfx_round_frame(c, wx, wy, ww, wh, th->radius, th->border);
+        const int x = 14, ty = r.y + 91, by = r.y + 111;
         uint16_t col = pct >= 0 ? ui_battery_color(th, pct) : th->muted;
-        gfx_round_frame(c, wx + 10, wy + 10, 46, 15, 3, th->dim);
-        gfx_fill_rect(c, wx + 56, wy + 14, 3, 7, th->dim);
-        if(pct > 0) {
-            int fill = (pct > 100 ? 100 : pct) * 40 / 100;
-            if(fill < 1) fill = 1;
-            gfx_fill_round_rect(c, wx + 13, wy + 13, fill, 9, 2, col);
-        }
-        char buf[16];
+
+        gfx_text(c, x, ty, "BAT", th->font_text, th->dim);
+        char buf[24];
         if(pct >= 0)
             snprintf(buf, sizeof(buf), "%d%%", pct);
         else
             snprintf(buf, sizeof(buf), "--%%");
-        gfx_text(c, wx + 68, wy + 6, buf, th->font_title, col);
-        if(charging) gfx_text(c, wx + 118, wy + 11, "+", th->font_text, th->green);
+        gfx_text(c, x + 36, ty, buf, th->font_text, col);
+        int vx = x + 36 + gfx_text_width(buf, th->font_text) + 8;
+        if(charging) {
+            gfx_text(c, vx, ty, "CHG", th->font_text, th->green);
+        } else if(volts > 0.0f) {
+            snprintf(buf, sizeof(buf), "%.2fV", (double)volts);
+            gfx_text(c, vx, ty, buf, th->font_text, th->dim);
+        }
+        draw_bar(c, x, by, 138, 4, pct < 0 ? 0 : pct, th->border, col);
     }
 
-    /* SD widget */
+    /* SD block */
     {
         TriadaSdInfo sd;
         memset(&sd, 0, sizeof(sd));
         bool ok = ui->p.get_sd_info ? ui->p.get_sd_info(ui->p.ctx, &sd) : false;
-        const int wx = W - 154, wy = r.y + 86, ww = 140, wh = 34;
-        gfx_fill_round_rect(c, wx, wy, ww, wh, th->radius, th->surface);
-        gfx_round_frame(c, wx, wy, ww, wh, th->radius, th->border);
-        char buf[40];
+        const int x = 168, ty = r.y + 91, by = r.y + 111;
+        gfx_text(c, x, ty, "SD", th->font_text, th->dim);
+        char buf[32];
         if(ok && sd.present) {
             uint32_t tenths = (sd.free_mb * 10u + 512u) / 1024u;
-            uint32_t tot = (sd.total_mb + 512u) / 1024u;
-            snprintf(buf, sizeof(buf), "SD %lu.%lu / %luGB", (unsigned long)(tenths / 10u),
-                     (unsigned long)(tenths % 10u), (unsigned long)tot);
-            gfx_text(c, wx + 12, wy + 10, buf, th->font_text, th->text);
+            snprintf(buf, sizeof(buf), "%lu.%luG free", (unsigned long)(tenths / 10u),
+                     (unsigned long)(tenths % 10u));
+            gfx_text(c, x + 28, ty, buf, th->font_text, th->text);
+            int used_pct = sd.total_mb > 0 ? (int)(100u - (uint32_t)((uint64_t)sd.free_mb * 100u / sd.total_mb)) : 0;
+            draw_bar(c, x, by, 138, 4, 100 - used_pct, th->border, th->accent);
         } else {
-            gfx_text(c, wx + 12, wy + 10, "SD  no card", th->font_text, th->yellow);
+            snprintf(buf, sizeof(buf), "no card");
+            gfx_text(c, x + 28, ty, buf, th->font_text, th->yellow);
+            draw_bar(c, x, by, 138, 4, 0, th->border, th->accent);
         }
     }
 }
 
 static bool desktop_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     (void)scr;
-    if(ui->anim_active || ui->confirm_active) return false;
-    if(now_ms - s_state.last_ms >= 45u) {
-        s_state.last_ms = now_ms;
-        return true;
-    }
+    (void)now_ms;
+    /* the clock only changes once a minute; the core repaints on minute change */
+    (void)ui;
     return false;
 }
 

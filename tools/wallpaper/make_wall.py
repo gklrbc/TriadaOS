@@ -64,49 +64,18 @@ def cover_resize(img: Image.Image) -> Image.Image:
 
 
 def make_default() -> Image.Image:
-    """TriadaOS default wallpaper: deep navy gradient, soft glow, dot grid."""
-    import math
-    img = Image.new("RGB", (W, H))
-    px = img.load()
-    for y in range(H):
-        for x in range(W):
-            # diagonal gradient #060a11 -> #0c1728
-            t = (x / W) * 0.55 + (y / H) * 0.45
-            r = int(6 + 6 * t)
-            g = int(10 + 13 * t)
-            b = int(17 + 23 * t)
-            # soft blue glow upper-right
-            d = math.hypot(x - 252, y - 34)
-            gl = max(0.0, 1.0 - d / 150.0) ** 2.2
-            r += int(24 * gl)
-            g += int(66 * gl)
-            b += int(132 * gl)
-            # violet glow lower-left
-            d2 = math.hypot(x - 36, y - 146)
-            gl2 = max(0.0, 1.0 - d2 / 140.0) ** 2.4
-            r += int(40 * gl2)
-            g += int(20 * gl2)
-            b += int(92 * gl2)
-            # vignette
-            vx = (x - W / 2) / (W / 2)
-            vy = (y - H / 2) / (H / 2)
-            vig = 1.0 - 0.28 * min(1.0, vx * vx * 0.6 + vy * vy * 0.8)
-            r, g, b = int(r * vig), int(g * vig), int(b * vig)
-            px[x, y] = (min(255, r), min(255, g), min(255, b))
-
-    # delicate dot grid
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    for gy in range(14, H, 16):
-        for gx in range(12, W, 16):
-            d.point((gx, gy), fill=(150, 190, 255, 70))
-    # faint tri-arc emblem watermark bottom-right
-    cx, cy, rad = 280, 142, 34
-    for k in range(3):
-        d.arc((cx - rad, cy - rad, cx + rad, cy + rad), 20 + k * 120, 20 + k * 120 + 82,
-              fill=(120, 170, 255, 46), width=3)
-    ov = ov.filter(ImageFilter.GaussianBlur(0.4))
-    img = Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")
+    """TriadaOS wallpaper: flat dark grid with a thin corner bracket."""
+    img = Image.new("RGB", (W, H), (8, 11, 16))
+    d = ImageDraw.Draw(img)
+    for gy in range(8, H, 16):
+        for gx in range(8, W, 16):
+            d.point((gx, gy), fill=(26, 34, 46))
+    # corner brackets (thin, 1 px)
+    c = (52, 74, 104)
+    d.line((W - 34, 10, W - 10, 10), fill=c)
+    d.line((W - 10, 10, W - 10, 30), fill=c)
+    d.line((10, H - 30, 10, H - 10), fill=c)
+    d.line((10, H - 10, 34, H - 10), fill=c)
     return img
 
 

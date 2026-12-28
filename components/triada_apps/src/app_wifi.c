@@ -126,14 +126,19 @@ static void wifi_sntp_run(TriadaUi* ui) {
         triada_ui_toast(ui, "No wifi.txt on SD");
         return;
     }
-    if(!triada_wifi_connect(ssid, pass, 12000)) {
+    if(!triada_wifi_connect(ssid, pass, 15000)) {
         uint8_t r = triada_wifi_last_disconnect_reason();
         if(r == 15) triada_ui_toast(ui, "Wrong password");
         else if(r == 201) triada_ui_toast(ui, "Network not found");
-        else triada_ui_toast(ui, "Connect failed");
+        else if(r == 0) triada_ui_toast(ui, "No answer from network");
+        else {
+            char msg[40];
+            snprintf(msg, sizeof(msg), "Connect failed (r=%u)", (unsigned)r);
+            triada_ui_toast(ui, msg);
+        }
         return;
     }
-    bool ok = triada_wifi_sntp_sync(8000);
+    bool ok = triada_wifi_sntp_sync(10000);
     triada_wifi_disconnect();
     if(ok) {
         triada_ui_time_changed(ui);

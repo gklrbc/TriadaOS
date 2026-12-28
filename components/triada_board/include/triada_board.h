@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define TRIADAOS_VERSION "v0.1.0"
+#define TRIADAOS_VERSION "v0.2.0"
 
 /* The card is mounted at /sdcard; folders are at the card root, matching the
  * Momentum/Flipper layout seen on a PC (F:\firmware, F:\subghz, F:\infrared). */

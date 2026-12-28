@@ -5,8 +5,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#define MENU_ANIM_MS 140u
+
 typedef struct {
     TriadaList list;
+    float sel_f, top_f; /* animated selection / scroll position (in rows) */
+    float sel0, top0; /* animation start values */
+    uint32_t anim_start;
+    bool anim;
 } MenuState;
 
 static MenuState s_state;
@@ -132,17 +138,33 @@ static void menu_enter(TriadaScreen* scr, TriadaUi* ui) {
         s_state.list.top = top;
         ui_list_fix(&s_state.list);
     }
+    s_state.sel_f = s_state.sel0 = (float)s_state.list.sel;
+    s_state.top_f = s_state.top0 = (float)s_state.list.top;
+    s_state.anim = false;
+}
+
+static void menu_start_anim(TriadaUi* ui) {
+    s_state.sel0 = s_state.sel_f;
+    s_state.top0 = s_state.top_f;
+    s_state.anim_start = ui_millis(ui);
+    s_state.anim = true;
 }
 
 static bool menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
     if(ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) {
         if(key == TRIADA_KEY_UP) {
-            if(ui_list_move(&s_state.list, -1, false)) ui->dirty = true;
+            if(ui_list_move(&s_state.list, -1, false)) {
+                menu_start_anim(ui);
+                ui->dirty = true;
+            }
             return true;
         }
         if(key == TRIADA_KEY_DOWN) {
-            if(ui_list_move(&s_state.list, +1, false)) ui->dirty = true;
+            if(ui_list_move(&s_state.list, +1, false)) {
+                menu_start_anim(ui);
+                ui->dirty = true;
+            }
             return true;
         }
         if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
@@ -154,22 +176,52 @@ static bool menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKey
     return false;
 }
 
+static bool menu_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(!s_state.anim) return false;
+    uint32_t el = now_ms - s_state.anim_start;
+    float p = el >= MENU_ANIM_MS ? 1.0f : (float)el / (float)MENU_ANIM_MS;
+    float inv = 1.0f - p;
+    float e = 1.0f - inv * inv * inv; /* ease-out cubic */
+    float sel_t = (float)s_state.list.sel;
+    float top_t = (float)s_state.list.top;
+    s_state.sel_f = s_state.sel0 + (sel_t - s_state.sel0) * e;
+    s_state.top_f = s_state.top0 + (top_t - s_state.top0) * e;
+    if(p >= 1.0f) {
+        s_state.sel_f = sel_t;
+        s_state.top_f = top_t;
+        s_state.anim = false;
+    }
+    return true;
+}
+
 static void menu_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     (void)scr;
     const TriadaTheme* th = ui->th;
     TriadaRect r = ui_content_rect(ui);
     const int row_h = th->row_h;
-    const int top = s_state.list.top;
+    const float top_f = s_state.top_f;
+    const float sel_f = s_state.sel_f;
     const int rows = s_state.list.rows;
+    const int area_top = r.y;
+    const int area_bot = r.y + rows * row_h;
+    const int total_rows = TRIADA_APP_COUNT;
 
-    for(int i = 0; i < rows; i++) {
-        int idx = top + i;
-        if(idx >= TRIADA_APP_COUNT) break;
-        int y = r.y + i * row_h;
-        bool sel = (idx == s_state.list.sel);
-        if(sel) {
+    /* selection highlight (slides smoothly between rows) */
+    {
+        float yf = (float)r.y + (sel_f - top_f) * (float)row_h;
+        int y = (int)(yf + 0.5f);
+        if(y >= area_top && y + row_h <= area_bot + 1) {
             gfx_fill_round_rect(c, 5, y, TRIADA_SCREEN_W - 12, row_h - 1, th->radius_row, th->accent);
         }
+    }
+
+    /* rows, scrolled by top_f (only fully visible rows are drawn) */
+    for(int idx = 0; idx < total_rows; idx++) {
+        float yf = (float)r.y + ((float)idx - top_f) * (float)row_h;
+        if(yf < (float)area_top - 0.5f || yf + (float)row_h > (float)area_bot + 0.5f) continue;
+        int y = (int)(yf + 0.5f);
+        bool sel = (idx == s_state.list.sel);
         draw_app_icon(c, k_order[idx], 9, y, sel ? th->text : th->accent_hi);
         gfx_text_clip(c, 31, y, TRIADA_SCREEN_W - 70, triada_ui_app_title(k_order[idx]),
                       th->font_text, th->text);
@@ -191,8 +243,8 @@ static void menu_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         int th_h = h * rows / s_state.list.count;
         if(th_h < 8) th_h = 8;
         int max_top = s_state.list.count - rows;
-        int ty = r.y + (max_top > 0 ? (h - th_h) * top / max_top : 0);
-        gfx_fill_round_rect(c, x, ty, 3, th_h, 1, th->accent);
+        float tyf = (float)r.y + (max_top > 0 ? (float)(h - th_h) * top_f / (float)max_top : 0.0f);
+        gfx_fill_round_rect(c, x, (int)(tyf + 0.5f), 3, th_h, 1, th->accent);
     }
 }
 
@@ -201,6 +253,7 @@ static const TriadaScreenOps k_menu_ops = {
     .enter = menu_enter,
     .input = menu_input,
     .draw = menu_draw,
+    .tick = menu_tick,
 };
 
 static TriadaScreen k_menu = {

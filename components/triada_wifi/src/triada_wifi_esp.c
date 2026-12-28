@@ -425,7 +425,10 @@ bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
         timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
     }
 
-    esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(TRIADA_WIFI_SNTP_SERVER);
+    /* Hostname plus numeric fallbacks: SNTP still works when DNS is broken.
+     * Requires CONFIG_LWIP_SNTP_MAX_SERVERS >= 3 (sdkconfig.defaults). */
+    esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+        3, ESP_SNTP_SERVER_LIST(TRIADA_WIFI_SNTP_SERVER, "162.159.200.1", "216.239.35.0"));
     esp_err_t err = esp_netif_sntp_init(&sntp_cfg);
     if (err == ESP_ERR_INVALID_STATE) {
         /* Already initialized by a previous call: reuse the instance. */

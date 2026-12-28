@@ -142,9 +142,9 @@ static const TriadaTheme* const k_themes[] = {
     &triada_theme_crimson,
 };
 
-const TriadaTheme* triada_theme_list(size_t* count) {
+const TriadaTheme* const* triada_theme_list(size_t* count) {
     if(count) *count = sizeof(k_themes) / sizeof(k_themes[0]);
-    return k_themes[0];
+    return k_themes;
 }
 
 const TriadaTheme* triada_theme_by_name(const char* name) {

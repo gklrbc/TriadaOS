@@ -99,7 +99,7 @@ static bool tx_ensure(uint32_t carrier_hz, float duty) {
             .clk_src = RMT_CLK_SRC_DEFAULT,
             .resolution_hz = IR_RMT_RESOLUTION_HZ,
             .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
-            .trans_queue_depth = 0, /* blocking transmits only */
+            .trans_queue_depth = 4, /* IDF rejects 0 for TX channels */
         };
         if (rmt_new_tx_channel(&cfg, &s_tx_chan) != ESP_OK) {
             ESP_LOGE(TAG, "TX channel creation failed");
@@ -456,7 +456,7 @@ bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = IR_RMT_RESOLUTION_HZ,
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
-        .trans_queue_depth = 0,
+        .trans_queue_depth = 4,
     };
     if (rmt_new_tx_channel(&cfg, &s_jam_chan) != ESP_OK) {
         ESP_LOGE(TAG, "jammer channel creation failed");
