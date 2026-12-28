@@ -929,8 +929,8 @@ static void sg_diag_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     const char* p = s_diag;
     while(*p && ty < y + h - 14) {
         int len = 0;
+        char tmp[80];
         while(p[len] && p[len] != '\n') {
-            char tmp[80];
             int l = len + 1;
             if(l >= (int)sizeof(tmp)) l = (int)sizeof(tmp) - 1;
             memcpy(tmp, p, (size_t)l);

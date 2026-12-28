@@ -20,13 +20,36 @@ press Reset while holding UP.
   (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH).
 - **WiFi**: credentials from `wifi.txt` on SD, SNTP sync, network scan, deauth.
 - **BLE**: device scan, BLE spam.
-- **IR** (later): learn/save/send, Flipper `.ir` library on SD, IR jammer.
+- **IR**: learn/save/send (NEC, NECext, Samsung32, SIRC, RC5/RC5X, RC6, RAW), Flipper `.ir`
+  library on SD (`/ext/infrared/`), IR jammer.
+- **Files**: simple SD browser.
 - Works with or without the SD card; settings live in `/ext/triadaos/settings.cfg`.
 
 ## Build
 
-Requires ESP-IDF v5.4.1 (`ESP_IDF_DIR`, `IDF_TOOLS_PATH`). See `docs/ARCH.md`.
-`tools/emulator/` contains a Win32 host emulator for the UI (no hardware needed).
+1. Install ESP-IDF v5.4.1 and set `ESP_IDF_DIR` / `IDF_TOOLS_PATH` (or use the defaults
+   `D:\esp\esp-idf` / `D:\esp\espressif`).
+2. Run `build_merged_triadaos.bat` → `build_triada\triadaos_merged.bin`
+   (DIO header: bootloader @0x0, partition table @0x8000, app @0x20000; ~1.2 MB).
+3. `tools/emulator/build.bat` builds the Win32 host UI emulator (no hardware needed).
+
+## Install (Momentum Dual Boot)
+
+1. Copy `build_triada\triadaos_merged.bin` to the SD card as `/ext/firmware/triadaos_merged.bin`.
+2. In Momentum open **Dual Boot**, select `triadaos_merged.bin` and install it.
+3. Boot TriadaOS from Dual Boot. To return to Momentum: press Reset while holding **UP**.
+
+## SD card layout
+
+- `/ext/triadaos/settings.cfg` — settings (`brightness=`, `dim_sec=`, `sleep_sec=`, `list_rows=`).
+- `/ext/triadaos/wifi.txt` — `ssid=...` / `password=...` for SNTP time sync and deauth.
+- `/ext/subghz/` — Flipper `.sub` files; `/ext/infrared/` — Flipper `.ir` files.
+
+## Controls
+
+- **UP / DW** — move, **SEL** — open/change, **hold SEL** — long action (save/reset), **hold UP** — back.
+- **hold SEL + UP / DW** — Left / Right (band switch, value decrement/increment).
+- Idle: dim after 3 min, deep sleep after 5 min (wake key: **UP** — the only RTC pin among the buttons).
 
 ## Status
 

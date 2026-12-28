@@ -42,7 +42,15 @@
 - Правки под IDF 5.4.1 в бэкендах: `esp_sntp_config_t` (wifi), `disc.itvl` (NimBLE), NimBLE роли
   CENTRAL/PERIPHERAL включены (иначе `ble_gap.c` IDF не компилируется).
 
+- **Сборка прошла**: `build_merged_triadaos.bat` → `build_triada/triadaos_merged.bin`
+  (1 289 040 байт, DIO-заголовок; app 0x11ab50, запас в разделе 72%).
+  По пути поправлены: NimBLE роли (CENTRAL/PERIPHERAL), `esp_sntp_config_t` (wifi), `disc.itvl` (ble),
+  формат-трункации в Files/IR, `tmp` в диагностике Sub-GHz, отсутствовавшая фабрика `wifi_scan_screen()`.
+- **Sub-GHz (`triada_subghz`)** — сабагент B добил: 302 проверки, 0 ошибок; RMT TX/RX на GDO0 GPIO21.
+- **Все 5 бэкендов готовы**, все экраны приложений подключены (Sub-GHz, 2.4 GHz, WiFi, BLE, IR, Files).
+
 ### Дальше
-- Дождаться сборки образа; проверить на железе через Momentum Dual Boot.
-- SubGHz (`triada_subghz`) — дождаться сабагента B (или написать самому) + экран Sub-GHz.
-- Тест на устройстве: дисплей, кнопки, SD, АКБ, WiFi SNTP, nRF24 джеммер/спектр.
+- Установить образ на устройство через Momentum Dual Boot (`/ext/firmware/triadaos_merged.bin`),
+  проверить дисплей, кнопки, SD, АКБ, self-test, WiFi SNTP/скан, nRF24 джеммер/спектр, Sub-GHz, IR.
+- По результатам теста на железе — правки; дальше по плану: on-screen keyboard, виджет-картинка,
+  доработка экранов (фоновые задачи для долгих операций, чтобы UI не подвисал).

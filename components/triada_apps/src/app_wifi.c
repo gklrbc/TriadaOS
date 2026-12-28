@@ -287,6 +287,10 @@ static TriadaScreen k_wifi_scan = {
     .hints = "UP/DW scroll   SEL rescan   hold UP back",
 };
 
+static TriadaScreen* wifi_scan_screen(void) {
+    return &k_wifi_scan;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Deauth: target AP picker                                                  */
 /* ------------------------------------------------------------------------- */
