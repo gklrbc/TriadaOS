@@ -1,0 +1,30 @@
+#include "triada_ui_theme.h"
+
+/* Default TriadaOS theme: dark minimal with a blue accent. */
+const TriadaTheme triada_theme_dark_blue = {
+    .name = "dark-blue",
+    .bg = TRIADA_COLOR_BG,
+    .surface = TRIADA_COLOR_SURFACE,
+    .surface2 = TRIADA_COLOR_SURFACE2,
+    .border = TRIADA_COLOR_BORDER,
+    .text = TRIADA_COLOR_TEXT,
+    .dim = TRIADA_COLOR_DIM,
+    .muted = TRIADA_COLOR_MUTED,
+    .accent = TRIADA_COLOR_ACCENT,
+    .accent_hi = TRIADA_COLOR_ACCENT_HI,
+    .accent_lo = TRIADA_COLOR_ACCENT_LO,
+    .green = TRIADA_COLOR_GREEN,
+    .yellow = TRIADA_COLOR_YELLOW,
+    .red = TRIADA_COLOR_RED,
+    .status_h = 18,
+    .footer_h = 19,
+    .row_h = 16,
+    .radius = 8,
+    .radius_row = 4,
+    .pad = 6,
+    .font_text = TRIADA_FONT_SMALL,
+    .font_title = TRIADA_FONT_MEDIUM,
+    .font_clock = TRIADA_FONT_BIG,
+    .show_hints = true,
+    .show_statusbar = true,
+};
