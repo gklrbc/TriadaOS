@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "triada_board.h"
 #include "triada_wifi.h"
@@ -67,9 +68,57 @@ static uint16_t rssi_color(const TriadaTheme* th, int8_t rssi) {
 /* Root menu                                                                 */
 /* ------------------------------------------------------------------------- */
 
-enum { WIFI_ITEM_SNTP = 0, WIFI_ITEM_SCAN, WIFI_ITEM_DEAUTH, WIFI_ITEM_FILE, WIFI_ITEM_COUNT };
+enum {
+    WIFI_ITEM_SNTP = 0,
+    WIFI_ITEM_SCAN,
+    WIFI_ITEM_DEAUTH,
+    WIFI_ITEM_EDIT,
+    WIFI_ITEM_FILE,
+    WIFI_ITEM_COUNT
+};
 
 static TriadaList s_menu_list;
+
+/* ---- on-device wifi.txt editor (keyboard) ---- */
+
+static char s_edit_ssid[33];
+static char s_edit_pass[65];
+
+static void wifi_edit_save(TriadaUi* ui, const char* text, void* ctx);
+static void wifi_edit_ssid_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    snprintf(s_edit_ssid, sizeof(s_edit_ssid), "%s", text);
+    ui_text_input(ui, "WiFi password", s_edit_pass, true, 64, wifi_edit_save, NULL);
+}
+
+static void wifi_edit_save(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    snprintf(s_edit_pass, sizeof(s_edit_pass), "%s", text);
+    if(!triada_board_sd_present()) {
+        triada_ui_toast(ui, "No SD card");
+        return;
+    }
+    mkdir(TRIADA_APP_DIR, 0777);
+    FILE* f = fopen(TRIADA_WIFI_CREDS_PATH, "w");
+    if(!f) {
+        triada_ui_toast(ui, "Cannot write SD");
+        return;
+    }
+    fprintf(f, "ssid=%s\npassword=%s\n", s_edit_ssid, s_edit_pass);
+    fclose(f);
+    triada_ui_toast(ui, "Saved wifi.txt");
+}
+
+static void wifi_edit_start(TriadaUi* ui) {
+    char ssid[33], pass[65];
+    if(!wifi_load_creds(ssid, sizeof(ssid), pass, sizeof(pass))) {
+        ssid[0] = '\0';
+        pass[0] = '\0';
+    }
+    snprintf(s_edit_ssid, sizeof(s_edit_ssid), "%s", ssid);
+    snprintf(s_edit_pass, sizeof(s_edit_pass), "%s", pass);
+    ui_text_input(ui, "WiFi network (SSID)", s_edit_ssid, false, 32, wifi_edit_ssid_done, NULL);
+}
 
 static void wifi_sntp_run(TriadaUi* ui) {
     char ssid[33], pass[65];
@@ -118,6 +167,9 @@ static bool wifi_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tria
         case WIFI_ITEM_DEAUTH:
             ui_push(ui, wifi_deauth_screen(), +1);
             return true;
+        case WIFI_ITEM_EDIT:
+            wifi_edit_start(ui);
+            return true;
         case WIFI_ITEM_FILE:
             triada_ui_toast(ui, wifi_creds_present() ? "wifi.txt found on SD" : "wifi.txt missing on SD");
             return true;
@@ -150,6 +202,10 @@ static void wifi_menu_row(
         break;
     case WIFI_ITEM_DEAUTH:
         snprintf(label, label_cap, "Deauth attack");
+        value[0] = '\0';
+        break;
+    case WIFI_ITEM_EDIT:
+        snprintf(label, label_cap, "Edit credentials");
         value[0] = '\0';
         break;
     case WIFI_ITEM_FILE:

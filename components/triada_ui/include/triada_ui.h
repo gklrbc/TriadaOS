@@ -31,6 +31,7 @@ typedef struct {
     uint16_t dim_sec; /* backlight dim timeout */
     uint16_t sleep_sec; /* deep sleep timeout */
     uint8_t list_rows; /* 4..8 rows per list page */
+    char theme[16]; /* theme pack name, e.g. "dark-blue" */
 } TriadaSettings;
 
 typedef struct {
@@ -58,6 +59,9 @@ typedef struct {
     void (*self_test)(void* ctx, char* out, size_t cap);
     void (*settings_changed)(void* ctx, const TriadaSettings* s);
     void (*factory_reset)(void* ctx);
+    /* Optional custom desktop wallpaper: 320x170 RGB565, already dimmed by the
+     * platform (NULL -> plain theme background). */
+    const uint16_t* (*get_wallpaper)(void* ctx);
 } TriadaUiPlatform;
 
 typedef enum {
@@ -93,6 +97,10 @@ void triada_ui_invalidate(TriadaUi* ui);
 
 /* Swap the look: colours, metrics and font roles are all in TriadaTheme. */
 void triada_ui_set_theme(TriadaUi* ui, const TriadaTheme* theme);
+
+/* Boot splash frame: draws the animated TriadaOS splash for time t_ms
+ * (0..1400) on a 320x170 canvas using the given theme. */
+void triada_ui_draw_splash(TriadaCanvas* c, uint32_t t_ms, const TriadaTheme* theme, const char* version);
 
 #ifdef __cplusplus
 }

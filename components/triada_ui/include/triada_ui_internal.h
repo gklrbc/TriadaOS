@@ -134,12 +134,32 @@ void ui_list_draw(
     TriadaListRowFn row_fn,
     void* ctx);
 
+/* ---- shared artwork (triada_ui_art.c) ---- */
+/* Triada emblem: orbiting arc segments around a T monogram. radius is the
+ * outer ring radius in pixels (24.5 matches the desktop logo). */
+void ui_draw_emblem(TriadaCanvas* c, const TriadaTheme* th, int cx, int cy, float rot, float radius);
+
+/* ---- on-screen keyboard / text prompt ---- */
+typedef void (*UiTextDoneFn)(TriadaUi* ui, const char* text, void* ctx);
+/* Pushes the keyboard screen with the given title, initial text, optional
+ * password masking and max length. on_done runs with the final text (the
+ * screen has already been popped), so it may push the next screen. */
+void ui_text_input(
+    TriadaUi* ui,
+    const char* title,
+    const char* initial,
+    bool password,
+    size_t max_len,
+    UiTextDoneFn on_done,
+    void* ctx);
+
 /* ---- screens ---- */
 TriadaScreen* scr_desktop_get(void);
 TriadaScreen* scr_menu_get(void);
 TriadaScreen* scr_system_get(void);
 TriadaScreen* scr_selftest_get(void);
 TriadaScreen* scr_page_get(TriadaAppId app); /* generic page for placeholder apps */
+TriadaScreen* scr_keyboard_get(void);
 
 const char* triada_ui_app_title(TriadaAppId app);
 const char* triada_ui_app_desc(TriadaAppId app);

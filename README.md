@@ -39,6 +39,17 @@ press Reset while holding UP.
 2. In Momentum open **Dual Boot**, select `triadaos_merged.bin` and install it.
 3. Boot TriadaOS from Dual Boot. To return to Momentum: press Reset while holding **UP**.
 
+## Customization
+
+- **Themes** (System → Theme, saved in `settings.cfg`): `dark-blue`, `neon-purple`, `matrix`
+  (square corners), `sunset`, `ice`, `crimson`. The whole UI — desktop, menus, apps, boot splash —
+  follows the theme; adding one is a single struct in `triada_ui_theme.c`.
+- **Wallpaper**: put a 320x170 RGB565 raw at `/triadaos/wall.raw` (the firmware pre-dims it so the
+  clock and widgets stay readable). `tools/wallpaper/make_wall.py` converts any image, or builds the
+  built-in design: `python make_wall.py --default --out wall.raw` / `python make_wall.py photo.jpg`.
+- **Boot splash**: animated logo spin-up + progress bar in the active theme.
+- **On-device keyboard**: WiFi → Edit credentials writes `wifi.txt` to the SD card without a PC.
+
 ## SD card layout
 
 On the card (as seen on a PC) the folders sit at the root, like Momentum/Flipper

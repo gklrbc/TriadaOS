@@ -19,12 +19,49 @@
 
 #include "triada_gfx.h"
 #include "triada_ui.h"
+#include "triada_ui_internal.h"
 
 #define EMU_W TRIADA_SCREEN_W
 #define EMU_H TRIADA_SCREEN_H
 #define EMU_SCALE 3
 
 static uint32_t g_emu_time_ms = 0;
+static const char* g_emu_theme = NULL;
+static uint16_t* g_emu_wall = NULL;
+static bool g_kbd_demo = false;
+
+static void emu_kb_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ui;
+    (void)ctx;
+    printf("[emu] keyboard result: \"%s\"\n", text);
+}
+
+static const uint16_t* emu_get_wallpaper(void* ctx) {
+    (void)ctx;
+    return g_emu_wall;
+}
+
+/* Load a 320x170 RGB565 raw wallpaper and pre-dim it like the device does. */
+static bool emu_load_wall(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if(!f) return false;
+    size_t n = (size_t)EMU_W * EMU_H;
+    uint16_t* buf = (uint16_t*)malloc(n * sizeof(uint16_t));
+    if(!buf) {
+        fclose(f);
+        return false;
+    }
+    size_t got = fread(buf, sizeof(uint16_t), n, f);
+    fclose(f);
+    if(got != n) {
+        free(buf);
+        return false;
+    }
+    for(size_t i = 0; i < n; i++) buf[i] = gfx_mix(TRIADA_COLOR_BG, buf[i], 150);
+    free(g_emu_wall);
+    g_emu_wall = buf;
+    return true;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Emulator platform                                                         */
@@ -110,11 +147,12 @@ static void emu_self_test(void* ctx, char* out, size_t cap) {
 static void emu_settings_changed(void* ctx, const TriadaSettings* s) {
     (void)ctx;
     printf(
-        "[emu] settings: brightness=%u dim=%us sleep=%us rows=%u\n",
+        "[emu] settings: brightness=%u dim=%us sleep=%us rows=%u theme=%s\n",
         (unsigned)s->brightness,
         (unsigned)s->dim_sec,
         (unsigned)s->sleep_sec,
-        (unsigned)s->list_rows);
+        (unsigned)s->list_rows,
+        s->theme);
 }
 
 static void emu_factory_reset(void* ctx) {
@@ -186,12 +224,14 @@ static TriadaUi* create_ui(void) {
     p.self_test = emu_self_test;
     p.settings_changed = emu_settings_changed;
     p.factory_reset = emu_factory_reset;
+    p.get_wallpaper = emu_get_wallpaper;
     TriadaSettings s;
     memset(&s, 0, sizeof(s));
     s.brightness = 80;
     s.dim_sec = 180;
     s.sleep_sec = 300;
     s.list_rows = 7;
+    snprintf(s.theme, sizeof(s.theme), "%s", g_emu_theme ? g_emu_theme : "dark-blue");
     return triada_ui_create(&p, &s);
 }
 
@@ -221,6 +261,10 @@ static void advance(TriadaUi* ui, uint32_t ms) {
 static int run_shot(const char* out_path, const char* keys) {
     TriadaUi* ui = create_ui();
     if(!ui) return 1;
+    if(g_kbd_demo) {
+        ui_text_input(ui, "WiFi network (SSID)", "", false, 32, emu_kb_done, NULL);
+        advance(ui, 260);
+    }
     advance(ui, 120);
     if(keys) {
         char buf[1024];
@@ -401,10 +445,15 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(65001);
     const char* shot = NULL;
     const char* keys = NULL;
+    const char* wall = NULL;
     for(int i = 1; i < argc; i++) {
         if(strcmp(argv[i], "--shot") == 0 && i + 1 < argc) shot = argv[++i];
         else if(strcmp(argv[i], "--keys") == 0 && i + 1 < argc) keys = argv[++i];
+        else if(strcmp(argv[i], "--theme") == 0 && i + 1 < argc) g_emu_theme = argv[++i];
+        else if(strcmp(argv[i], "--wall") == 0 && i + 1 < argc) wall = argv[++i];
+        else if(strcmp(argv[i], "--kbd") == 0) g_kbd_demo = true;
     }
+    if(wall && !emu_load_wall(wall)) printf("[emu] cannot load wallpaper: %s\n", wall);
     if(shot) return run_shot(shot, keys);
     return run_window();
 }

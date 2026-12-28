@@ -41,6 +41,10 @@ bool triada_board_battery(int* pct, float* volts, bool* charging);
 bool triada_board_sd_present(void);
 bool triada_board_sd_info(TriadaSdInfo* info);
 
+/* Custom desktop wallpaper from /sdcard/triadaos/wall.raw (320x170 RGB565,
+ * pre-dimmed); NULL when the file is missing or not exactly the right size. */
+const uint16_t* triada_board_wallpaper(void);
+
 /* Memory info */
 void triada_board_mem(uint32_t* heap_free, uint32_t* heap_largest, uint32_t* psram_free);
 

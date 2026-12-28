@@ -79,6 +79,29 @@ static void hook_factory_reset(void* ctx) {
     triada_board_factory_reset();
 }
 
+static const uint16_t* hook_get_wallpaper(void* ctx) {
+    (void)ctx;
+    return triada_board_wallpaper();
+}
+
+/* Animated boot splash: emblem spins up, wordmark + version + progress bar. */
+static void show_splash(const TriadaSettings* s) {
+    const size_t bytes = (size_t)TRIADA_SCREEN_W * TRIADA_SCREEN_H * sizeof(uint16_t);
+    uint16_t* fb = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(!fb) fb = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if(!fb) return;
+    TriadaCanvas c;
+    gfx_init(&c, fb, TRIADA_SCREEN_W, TRIADA_SCREEN_H);
+    const TriadaTheme* th = triada_theme_by_name(s ? s->theme : NULL);
+    const uint32_t dur = 1400u;
+    for(uint32_t t = 0; t <= dur; t += 60u) {
+        triada_ui_draw_splash(&c, t, th, TRIADAOS_VERSION);
+        triada_board_flush(fb);
+        vTaskDelay(pdMS_TO_TICKS(45));
+    }
+    heap_caps_free(fb);
+}
+
 void app_main(void) {
     esp_err_t nvs = nvs_flash_init();
     if(nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -92,9 +115,12 @@ void app_main(void) {
 
     triada_board_settings_load(&s_settings);
     triada_apps_register();
-    ESP_LOGI(TAG, "TriadaOS %s: brightness=%u dim=%us sleep=%us rows=%u", TRIADAOS_VERSION,
+    ESP_LOGI(TAG, "TriadaOS %s: brightness=%u dim=%us sleep=%us rows=%u theme=%s", TRIADAOS_VERSION,
              (unsigned)s_settings.brightness, (unsigned)s_settings.dim_sec,
-             (unsigned)s_settings.sleep_sec, (unsigned)s_settings.list_rows);
+             (unsigned)s_settings.sleep_sec, (unsigned)s_settings.list_rows, s_settings.theme);
+
+    triada_board_set_backlight(s_settings.brightness);
+    show_splash(&s_settings);
 
     TriadaUiPlatform platform = {
         .ctx = NULL,
@@ -109,6 +135,7 @@ void app_main(void) {
         .self_test = hook_self_test,
         .settings_changed = hook_settings_changed,
         .factory_reset = hook_factory_reset,
+        .get_wallpaper = hook_get_wallpaper,
     };
 
     TriadaUi* ui = triada_ui_create(&platform, &s_settings);
@@ -116,7 +143,6 @@ void app_main(void) {
         ESP_LOGE(TAG, "UI allocation failed");
         return;
     }
-    triada_board_set_backlight(s_settings.brightness);
     triada_board_flush(triada_ui_framebuffer(ui));
 
     while(1) {

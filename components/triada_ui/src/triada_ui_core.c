@@ -213,12 +213,13 @@ TriadaUi* triada_ui_create(const TriadaUiPlatform* platform, const TriadaSetting
     TriadaUi* ui = (TriadaUi*)calloc(1, sizeof(TriadaUi));
     if(!ui) return NULL;
     ui->p = *platform;
-    ui->th = &triada_theme_dark_blue;
     if(initial) ui->settings = *initial;
     if(ui->settings.brightness < 20 || ui->settings.brightness > 100) ui->settings.brightness = 80;
     if(ui->settings.dim_sec < 10) ui->settings.dim_sec = 180;
     if(ui->settings.sleep_sec < 30) ui->settings.sleep_sec = 300;
     if(ui->settings.list_rows < 4 || ui->settings.list_rows > 8) ui->settings.list_rows = 7;
+    ui->th = triada_theme_by_name(ui->settings.theme);
+    snprintf(ui->settings.theme, sizeof(ui->settings.theme), "%s", ui->th->name);
 
     size_t fb_bytes = (size_t)UI_W * UI_H * sizeof(uint16_t);
     ui->fb_disp = ui->p.fb_alloc ? (uint16_t*)ui->p.fb_alloc(ui->p.ctx, fb_bytes) : NULL;

@@ -7,6 +7,7 @@
 
 typedef enum {
     SYS_BATTERY = 0,
+    SYS_THEME,
     SYS_BRIGHTNESS,
     SYS_DIM,
     SYS_SLEEP,
@@ -55,6 +56,10 @@ static void system_item_format(
             snprintf(value, value_cap, "n/a");
         break;
     }
+    case SYS_THEME:
+        snprintf(label, label_cap, "Theme");
+        snprintf(value, value_cap, "%s", ui->th ? ui->th->name : "dark-blue");
+        break;
     case SYS_BRIGHTNESS:
         snprintf(label, label_cap, "Brightness");
         snprintf(value, value_cap, "%u%%", (unsigned)ui->settings.brightness);
@@ -111,6 +116,18 @@ static void cycle_system_value(TriadaUi* ui, int delta) {
     TriadaSettings* s = &ui->settings;
     int sel = s_state.list.sel;
     switch((SystemItem)sel) {
+    case SYS_THEME: {
+        size_t n = 0;
+        const TriadaTheme* list = triada_theme_list(&n);
+        int idx = 0;
+        for(size_t i = 0; i < n; i++) {
+            if(ui->th && strcmp(list[i].name, ui->th->name) == 0) idx = (int)i;
+        }
+        idx = (idx + delta + (int)n) % (int)n;
+        ui->th = &list[idx];
+        snprintf(s->theme, sizeof(s->theme), "%s", list[idx].name);
+        break;
+    }
     case SYS_BRIGHTNESS: {
         static const uint8_t v[] = {20, 40, 60, 80, 100};
         int i = 0;
@@ -162,6 +179,8 @@ static void system_reset_confirmed(TriadaUi* ui, void* ctx) {
     ui->settings.dim_sec = 180;
     ui->settings.sleep_sec = 300;
     ui->settings.list_rows = 7;
+    ui->th = triada_theme_by_name("dark-blue");
+    snprintf(ui->settings.theme, sizeof(ui->settings.theme), "%s", ui->th->name);
     if(ui->p.settings_changed) ui->p.settings_changed(ui->p.ctx, &ui->settings);
     s_state.list.rows = system_rows(ui);
     ui_list_fix(&s_state.list);

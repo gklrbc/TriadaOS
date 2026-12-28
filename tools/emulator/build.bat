@@ -19,7 +19,9 @@ cl /nologo /std:c11 /utf-8 /W3 /O2 /D_CRT_SECURE_NO_WARNINGS ^
     "%~dp0..\..\components\triada_ui\src\triada_ui_core.c" ^
     "%~dp0..\..\components\triada_ui\src\triada_ui_list.c" ^
     "%~dp0..\..\components\triada_ui\src\triada_ui_theme.c" ^
+    "%~dp0..\..\components\triada_ui\src\triada_ui_art.c" ^
     "%~dp0..\..\components\triada_ui\src\triada_ui_apps.c" ^
+    "%~dp0..\..\components\triada_ui\src\scr_keyboard.c" ^
     "%~dp0..\..\components\triada_ui\src\scr_desktop.c" ^
     "%~dp0..\..\components\triada_ui\src\scr_menu.c" ^
     "%~dp0..\..\components\triada_ui\src\scr_system.c" ^

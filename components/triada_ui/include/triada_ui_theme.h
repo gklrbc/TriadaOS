@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "triada_gfx.h"
@@ -48,6 +49,16 @@ typedef struct {
 } TriadaTheme;
 
 extern const TriadaTheme triada_theme_dark_blue;
+extern const TriadaTheme triada_theme_neon_purple;
+extern const TriadaTheme triada_theme_matrix;
+extern const TriadaTheme triada_theme_sunset;
+extern const TriadaTheme triada_theme_ice;
+extern const TriadaTheme triada_theme_crimson;
+
+/* Built-in theme packs. by_name returns the default (dark-blue) for NULL or an
+ * unknown name. list returns the array of all themes in menu order. */
+const TriadaTheme* triada_theme_by_name(const char* name);
+const TriadaTheme* triada_theme_list(size_t* count);
 
 #ifdef __cplusplus
 }

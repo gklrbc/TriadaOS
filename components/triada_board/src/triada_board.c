@@ -265,10 +265,12 @@ bool board_sd_info_read(TriadaSdInfo* info) {
 
 void triada_board_settings_defaults(TriadaSettings* s) {
     if(!s) return;
+    memset(s, 0, sizeof(*s));
     s->brightness = 80;
     s->dim_sec = 180;
     s->sleep_sec = 300;
     s->list_rows = 7;
+    snprintf(s->theme, sizeof(s->theme), "dark-blue");
 }
 
 static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) {
@@ -303,6 +305,8 @@ void triada_board_settings_load(TriadaSettings* s) {
             s->sleep_sec = (uint16_t)clamp_u32((uint32_t)n, 30, 7200);
         } else if(strcmp(key, "list_rows") == 0) {
             s->list_rows = (uint8_t)clamp_u32((uint32_t)n, 4, 8);
+        } else if(strcmp(key, "theme") == 0) {
+            snprintf(s->theme, sizeof(s->theme), "%.15s", val);
         }
     }
     fclose(f);
@@ -318,6 +322,7 @@ void triada_board_settings_save(const TriadaSettings* s) {
         return;
     }
     fprintf(f, "brightness=%u\n", (unsigned)s->brightness);
+    fprintf(f, "theme=%s\n", s->theme[0] ? s->theme : "dark-blue");
     fprintf(f, "dim_sec=%u\n", (unsigned)s->dim_sec);
     fprintf(f, "sleep_sec=%u\n", (unsigned)s->sleep_sec);
     fprintf(f, "list_rows=%u\n", (unsigned)s->list_rows);
@@ -327,6 +332,45 @@ void triada_board_settings_save(const TriadaSettings* s) {
 void triada_board_factory_reset(void) {
     if(!s_card) return;
     remove(TRIADA_SETTINGS_PATH);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Custom desktop wallpaper                                                  */
+/* ------------------------------------------------------------------------- */
+
+#define WALL_W 320
+#define WALL_H 170
+#define WALL_BYTES ((size_t)WALL_W * WALL_H * sizeof(uint16_t))
+#define WALL_PATH TRIADA_APP_DIR "/wall.raw"
+
+static uint16_t* s_wall;
+
+static void wallpaper_load(void) {
+    if(!s_card) return;
+    FILE* f = fopen(WALL_PATH, "rb");
+    if(!f) return;
+    uint16_t* buf = (uint16_t*)heap_caps_malloc(WALL_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(!buf) {
+        fclose(f);
+        return;
+    }
+    size_t n = fread(buf, 1, WALL_BYTES, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if(n != WALL_BYTES || extra != EOF) {
+        heap_caps_free(buf);
+        return;
+    }
+    /* Pre-dim against the dark base colour so clock and widgets stay readable
+     * over any picture: ~59% wallpaper, ~41% background. */
+    const uint16_t bg = TRIADA_COLOR_BG;
+    for(size_t i = 0; i < (size_t)WALL_W * WALL_H; i++) buf[i] = gfx_mix(bg, buf[i], 150);
+    s_wall = buf;
+    ESP_LOGI(TAG, "wallpaper loaded: %s", WALL_PATH);
+}
+
+const uint16_t* triada_board_wallpaper(void) {
+    return s_wall;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -437,6 +481,7 @@ bool triada_board_init(void) {
     board_input_init();
     board_battery_init();
     board_sd_init();
+    wallpaper_load();
 
     s_last_activity_ms = triada_board_millis();
     ESP_LOGI(TAG, "TriadaOS %s board init: display=%s sd=%s", TRIADAOS_VERSION,

@@ -19,3 +19,4 @@ managed_components/
 tests/**/out/
 tests/**/*.obj
 tests/**/*.exe
+tools/wallpaper/*.raw
