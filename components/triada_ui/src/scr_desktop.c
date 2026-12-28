@@ -1,6 +1,7 @@
-/* Desktop screen: big clock, date, animated logo, battery and SD widgets. */
+/* Desktop screen: big clock, date, animated signal-wave logo, battery and SD widgets. */
 #include "triada_ui_internal.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -14,10 +15,44 @@ static const char* const k_wday[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", 
 static const char* const k_mon[12] =
     {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
-static void draw_triangle(TriadaCanvas* c, int cx, int base_y, int height, uint16_t color) {
-    int half = height * 9 / 20;
-    if(half < 3) half = 3;
-    gfx_fill_triangle(c, cx, base_y - height, cx - half, base_y, cx + half, base_y, color);
+/* Live RF-burst waveform: a spindle-shaped carrier whose amplitude envelope and
+ * phase animate with time. Drawn across the logo area above the wordmark. */
+static void draw_logo_wave(TriadaUi* ui, TriadaCanvas* c, const TriadaTheme* th, TriadaRect r) {
+    const int x0 = 168, x1 = 312;
+    const int cy = r.y + 33;
+    const float pi = 3.14159265f;
+    float t = (float)ui_millis(ui) / 1000.0f;
+
+    /* faint centre line + edge ticks */
+    gfx_hline(c, x0, cy, x1 - x0, th->accent_lo);
+    gfx_vline(c, x0 - 3, cy - 4, 9, th->border);
+    gfx_vline(c, x1 + 3, cy - 4, 9, th->border);
+
+    int prev_x = x0;
+    int prev_y = cy;
+    for(int x = x0; x <= x1; x++) {
+        float u = (float)(x - x0) / (float)(x1 - x0); /* 0..1 */
+        float env = sinf(pi * u); /* spindle envelope, zero at the ends */
+        float phase = 2.0f * pi * (t * 1.7f + u * 2.1f);
+        float yf = (float)cy + env * 17.0f * sinf(phase) +
+                   2.5f * sinf(phase * 1.9f + 1.3f) * (0.25f + 0.75f * env);
+        int y = (int)(yf + (yf >= 0.0f ? 0.5f : -0.5f));
+        if(y < cy - 21) y = cy - 21;
+        if(y > cy + 21) y = cy + 21;
+        uint16_t col = env > 0.72f ? th->accent_hi : (env > 0.22f ? th->accent : th->accent_lo);
+        if(x > x0) gfx_line(c, prev_x, prev_y, x, y, col);
+        prev_x = x;
+        prev_y = y;
+    }
+
+    /* bright "carrier" dot riding the wave at the centre */
+    {
+        float phase = 2.0f * pi * (t * 1.7f + 0.5f * 2.1f);
+        float yf = (float)cy + 17.0f * sinf(phase) + 2.5f * sinf(phase * 1.9f + 1.3f);
+        int y = (int)(yf + (yf >= 0.0f ? 0.5f : -0.5f));
+        gfx_fill_round_rect(c, 240 - 4, y - 4, 8, 8, 4, th->accent_hi);
+        gfx_fill_round_rect(c, 240 - 2, y - 2, 4, 4, 2, th->text);
+    }
 }
 
 static void desktop_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -64,17 +99,9 @@ static void desktop_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     }
     gfx_text(c, 16, r.y + 56, date, th->font_text, th->dim);
 
-    /* animated logo: three pulsing triangles + wordmark */
+    /* animated logo: live signal waveform + wordmark */
     {
-        static const uint8_t wave[16] = {0, 1, 2, 3, 4, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5};
-        uint32_t ph = ui_millis(ui) / 70u;
-        int base_y = r.y + 62;
-        const int cx[3] = {202, 240, 278};
-        const uint16_t cols[3] = {th->accent_lo, th->accent, th->accent_hi};
-        for(int i = 0; i < 3; i++) {
-            int h = 18 + wave[(ph + (uint32_t)i * 5u) & 15u] * 4;
-            draw_triangle(c, cx[i], base_y, h, cols[i]);
-        }
+        draw_logo_wave(ui, c, th, r);
         const char* brand = "TriadaOS";
         int bw = gfx_text_width(brand, th->font_title);
         gfx_text(c, 240 - bw / 2, r.y + 64, brand, th->font_title, th->text);
@@ -130,7 +157,7 @@ static void desktop_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
 static bool desktop_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     (void)scr;
     if(ui->anim_active || ui->confirm_active) return false;
-    if(now_ms - s_state.last_ms >= 55u) {
+    if(now_ms - s_state.last_ms >= 45u) {
         s_state.last_ms = now_ms;
         return true;
     }
