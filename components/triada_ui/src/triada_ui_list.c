@@ -79,11 +79,15 @@ void ui_list_draw(
         if(sel) {
             gfx_fill_round_rect(c, box_x, y, box_w, row_h - 1, th->radius_row, th->accent);
         }
-        gfx_text_clip(c, area.x + 14, y, box_w - 26, label, th->font_text, th->text);
         if(value[0]) {
             int vw = gfx_text_width(value, th->font_text);
             uint16_t col = sel ? th->text : vcol;
             gfx_text(c, area.x + area.w - 14 - vw, y, value, th->font_text, col);
+            int lw = box_w - 26 - vw - 6;
+            if(lw < 8) lw = 8;
+            gfx_text_clip(c, area.x + 14, y, lw, label, th->font_text, th->text);
+        } else {
+            gfx_text_clip(c, area.x + 14, y, box_w - 26, label, th->font_text, th->text);
         }
     }
     draw_scrollbar(c, th, area, l);

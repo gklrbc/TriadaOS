@@ -93,7 +93,16 @@ TriadaScreen* scr_page_get(TriadaAppId app) {
     return &k_pages[app];
 }
 
+static TriadaScreen* (*s_factories[TRIADA_APP_COUNT])(void);
+
+void triada_ui_register_app(TriadaAppId app, TriadaScreen* (*factory)(void)) {
+    if(app < 0 || app >= TRIADA_APP_COUNT) return;
+    s_factories[app] = factory;
+}
+
 TriadaScreen* triada_ui_app_screen(TriadaAppId app) {
+    if(app < 0 || app >= TRIADA_APP_COUNT) return scr_page_get(app);
+    if(s_factories[app]) return s_factories[app]();
     switch(app) {
     case TRIADA_APP_SYSTEM:
         return scr_system_get();

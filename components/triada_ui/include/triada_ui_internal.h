@@ -145,6 +145,10 @@ const char* triada_ui_app_title(TriadaAppId app);
 const char* triada_ui_app_desc(TriadaAppId app);
 TriadaScreen* triada_ui_app_screen(TriadaAppId app); /* app registry */
 
+/* Register a real screen factory for an app (overrides the built-in
+ * placeholder; System and Self-test stay built in). Called by triada_apps. */
+void triada_ui_register_app(TriadaAppId app, TriadaScreen* (*factory)(void));
+
 #ifdef __cplusplus
 }
 #endif

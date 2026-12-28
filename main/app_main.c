@@ -1,0 +1,137 @@
+/* TriadaOS entry point: board bring-up, UI platform hooks and the main loop. */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <nvs_flash.h>
+
+#include "triada_apps.h"
+#include "triada_board.h"
+#include "triada_ui.h"
+
+static const char* TAG = "TriadaOS";
+
+static TriadaSettings s_settings;
+
+/* ---- UI platform hooks ---- */
+
+static uint32_t hook_millis(void* ctx) {
+    (void)ctx;
+    return triada_board_millis();
+}
+
+static void* hook_fb_alloc(void* ctx, size_t bytes) {
+    (void)ctx;
+    void* p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(!p) p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return p;
+}
+
+static void hook_fb_free(void* ctx, void* ptr) {
+    (void)ctx;
+    heap_caps_free(ptr);
+}
+
+static bool hook_get_datetime(void* ctx, TriadaDateTime* dt) {
+    (void)ctx;
+    return triada_board_datetime(dt);
+}
+
+static bool hook_get_battery(void* ctx, int* pct, float* volts, bool* charging) {
+    (void)ctx;
+    return triada_board_battery(pct, volts, charging);
+}
+
+static bool hook_get_sd_info(void* ctx, TriadaSdInfo* info) {
+    (void)ctx;
+    return triada_board_sd_info(info);
+}
+
+static void hook_get_mem(void* ctx, uint32_t* heap_free, uint32_t* heap_largest, uint32_t* psram_free) {
+    (void)ctx;
+    triada_board_mem(heap_free, heap_largest, psram_free);
+}
+
+static const char* hook_get_version(void* ctx) {
+    (void)ctx;
+    return TRIADAOS_VERSION;
+}
+
+static void hook_self_test(void* ctx, char* out, size_t cap) {
+    (void)ctx;
+    triada_board_self_test(out, cap);
+}
+
+static void hook_settings_changed(void* ctx, const TriadaSettings* s) {
+    (void)ctx;
+    if(!s) return;
+    s_settings = *s;
+    triada_board_settings_save(s);
+    triada_board_set_backlight(s->brightness);
+}
+
+static void hook_factory_reset(void* ctx) {
+    (void)ctx;
+    triada_board_factory_reset();
+}
+
+void app_main(void) {
+    esp_err_t nvs = nvs_flash_init();
+    if(nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+
+    if(!triada_board_init()) {
+        ESP_LOGE(TAG, "display bring-up failed");
+    }
+
+    triada_board_settings_load(&s_settings);
+    triada_apps_register();
+    ESP_LOGI(TAG, "TriadaOS %s: brightness=%u dim=%us sleep=%us rows=%u", TRIADAOS_VERSION,
+             (unsigned)s_settings.brightness, (unsigned)s_settings.dim_sec,
+             (unsigned)s_settings.sleep_sec, (unsigned)s_settings.list_rows);
+
+    TriadaUiPlatform platform = {
+        .ctx = NULL,
+        .millis = hook_millis,
+        .fb_alloc = hook_fb_alloc,
+        .fb_free = hook_fb_free,
+        .get_datetime = hook_get_datetime,
+        .get_battery = hook_get_battery,
+        .get_sd_info = hook_get_sd_info,
+        .get_mem = hook_get_mem,
+        .get_version = hook_get_version,
+        .self_test = hook_self_test,
+        .settings_changed = hook_settings_changed,
+        .factory_reset = hook_factory_reset,
+    };
+
+    TriadaUi* ui = triada_ui_create(&platform, &s_settings);
+    if(!ui) {
+        ESP_LOGE(TAG, "UI allocation failed");
+        return;
+    }
+    triada_board_set_backlight(s_settings.brightness);
+    triada_board_flush(triada_ui_framebuffer(ui));
+
+    while(1) {
+        TriadaKey key;
+        TriadaKeyEvent ev;
+        while(triada_board_poll_input(&key, &ev)) {
+            triada_ui_input(ui, key, ev);
+        }
+
+        const TriadaSettings* cur = triada_ui_settings(ui);
+        if(cur) triada_board_idle_tick(cur);
+
+        if(triada_ui_tick(ui)) {
+            triada_board_flush(triada_ui_framebuffer(ui));
+        }
+        vTaskDelay(pdMS_TO_TICKS(4));
+    }
+}
