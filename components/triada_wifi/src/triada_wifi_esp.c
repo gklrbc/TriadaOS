@@ -1,0 +1,804 @@
+/* TriadaOS - triada_wifi ESP-IDF 5.4 implementation.
+ *
+ * All ESP-specific code lives here: NVS/netif/event-loop bring-up, STA
+ * association (WPA/WPA2/WPA3 + open), SNTP synchronization, blocking scan
+ * sorted by RSSI, promiscuous client discovery and raw 802.11 deauth TX.
+ * The pure helpers (credentials parsing, frame build/classify) come from
+ * triada_wifi_core.c.
+ *
+ * State policy:
+ *  - nothing connects automatically; association happens only inside
+ *    triada_wifi_connect();
+ *  - a public mutex serializes radio operations (connect / scan / promiscuous
+ *    capture / deauth burst);
+ *  - deauth and client capture first leave any STA association, pin the
+ *    channel, and restore promiscuous-off afterwards. */
+
+#include "triada_wifi.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+
+#define TAG "triada_wifi"
+
+#define LOCK_TIMEOUT_MS 5000
+#define CONNECT_POLL_MS 50
+#define CONNECT_MAX_RETRIES 3
+#define CLIENT_RING_SIZE 32   /* promiscuous RX callback -> listener ring */
+#define CLIENT_TRACKED_MAX 32 /* distinct client MACs kept per capture */
+#define CLIENT_POLL_MS 25     /* listener drain period */
+#define DEAUTH_TX_RETRY 3     /* retries on ESP_ERR_NO_MEM (TX ring full) */
+
+/* Bits used by the connect wait loop. */
+#define EV_CONNECTED (1U << 0)
+#define EV_GOT_IP (1U << 1)
+
+typedef struct {
+    uint8_t mac[TRIADA_WIFI_MAC_LEN];
+    int8_t rssi;
+} client_evt_t;
+
+static SemaphoreHandle_t s_lock;
+static EventGroupHandle_t s_events;
+static esp_netif_t* s_netif_sta;
+static bool s_wifi_inited; /* esp_wifi_init() done */
+static bool s_started;     /* esp_wifi_start() done */
+static volatile bool s_sta_connected;
+static volatile bool s_got_ip;
+static volatile uint8_t s_last_reason;
+
+/* Shared state of the promiscuous client capture. rx_cb runs in the WiFi
+ * task (single producer), the capturing task drains (single consumer). */
+static struct {
+    uint8_t target_bssid[TRIADA_WIFI_MAC_LEN];
+    bool filter_active;
+    client_evt_t ring[CLIENT_RING_SIZE];
+    volatile uint32_t ring_rd;
+    volatile uint32_t ring_wr;
+    uint8_t list[CLIENT_TRACKED_MAX][TRIADA_WIFI_MAC_LEN];
+    int list_count;
+} s_clients;
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Disconnect reasons that mean "credentials are wrong / AP refuses us":
+ * retrying the same association cannot succeed. */
+static bool reason_is_auth_fail(uint8_t reason) {
+    switch (reason) {
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT:
+    case WIFI_REASON_IE_IN_4WAY_DIFFERS:
+    case WIFI_REASON_802_1X_AUTH_FAILED:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_CONNECTION_FAIL:
+    case WIFI_REASON_ASSOC_FAIL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Local-leave reasons produced by our own esp_wifi_disconnect() call. */
+static bool reason_is_local_leave(uint8_t reason) {
+    return reason == WIFI_REASON_AUTH_LEAVE || reason == WIFI_REASON_ASSOC_LEAVE ||
+           reason == WIFI_REASON_STA_LEAVING;
+}
+
+/* Reset association state and return the radio to a clean background STA.
+ * Called with s_lock held (or from init where the lock is irrelevant). */
+static void disconnect_locked(void) {
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(NULL);
+    const wifi_promiscuous_filter_t all = {
+        .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_CTRL |
+                       WIFI_PROMIS_FILTER_MASK_DATA,
+    };
+    esp_wifi_set_promiscuous_filter(&all);
+    esp_wifi_disconnect();
+    s_sta_connected = false;
+    s_got_ip = false;
+    s_last_reason = 0;
+    if (s_events) {
+        xEventGroupClearBits(s_events, EV_CONNECTED | EV_GOT_IP);
+    }
+}
+
+static void wifi_event_handler(void* arg, esp_event_base_t base, int32_t id, void* data) {
+    (void)arg;
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_CONNECTED) {
+            s_sta_connected = true;
+            s_last_reason = 0;
+            if (s_events) {
+                xEventGroupSetBits(s_events, EV_CONNECTED);
+            }
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            const wifi_event_sta_disconnected_t* d = (const wifi_event_sta_disconnected_t*)data;
+            s_sta_connected = false;
+            s_got_ip = false;
+            s_last_reason = d ? d->reason : (uint8_t)WIFI_REASON_UNSPECIFIED;
+            if (s_events) {
+                xEventGroupClearBits(s_events, EV_CONNECTED | EV_GOT_IP);
+            }
+            ESP_LOGI(TAG, "sta disconnected, reason=%u", (unsigned)s_last_reason);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t* d = (const ip_event_got_ip_t*)data;
+        s_got_ip = true;
+        if (s_events) {
+            xEventGroupSetBits(s_events, EV_GOT_IP);
+        }
+        ESP_LOGI(TAG, "sta got ip: " IPSTR, IP2STR(&d->ip_info.ip));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+bool triada_wifi_init(void) {
+    if (s_started) {
+        return true;
+    }
+    if (!s_lock) {
+        s_lock = xSemaphoreCreateMutex();
+    }
+    if (!s_lock) {
+        return false;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return false;
+    }
+    if (s_started) { /* raced with another caller */
+        xSemaphoreGive(s_lock);
+        return true;
+    }
+
+    /* NVS: the WiFi driver persists calibration/base MAC data there. */
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_netif_init: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event loop: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    if (!s_netif_sta) {
+        s_netif_sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (!s_netif_sta) {
+            s_netif_sta = esp_netif_create_default_wifi_sta();
+        }
+    }
+    if (!s_netif_sta) {
+        ESP_LOGE(TAG, "cannot create STA netif");
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    if (!s_events) {
+        s_events = xEventGroupCreate();
+    }
+    if (!s_events) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    if (!s_wifi_inited) {
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        err = esp_wifi_init(&cfg);
+        if (err == ESP_ERR_WIFI_INIT_STATE) {
+            err = ESP_OK; /* already initialized elsewhere */
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
+            xSemaphoreGive(s_lock);
+            return false;
+        }
+        s_wifi_inited = true;
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    }
+
+    /* Register before esp_wifi_start() so WIFI_EVENT_STA_START is seen. */
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL);
+
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set mode: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    err = esp_wifi_start();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
+        ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    /* Request the PHY maximum; the driver clamps to the configured ceiling. */
+    esp_wifi_set_max_tx_power(84);
+
+    s_started = true;
+    ESP_LOGI(TAG, "wifi started (sta mode, no auto-connect)");
+    xSemaphoreGive(s_lock);
+    return true;
+}
+
+void triada_wifi_deinit(void) {
+    if (!s_lock) {
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return;
+    }
+    if (s_started) {
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(NULL);
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+        esp_err_t err = esp_wifi_deinit();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT) {
+            ESP_LOGW(TAG, "esp_wifi_deinit: %s", esp_err_to_name(err));
+        }
+        s_wifi_inited = false;
+        s_started = false;
+    }
+    s_sta_connected = false;
+    s_got_ip = false;
+    s_last_reason = 0;
+    if (s_events) {
+        xEventGroupClearBits(s_events, EV_CONNECTED | EV_GOT_IP);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+static bool ensure_started(void) {
+    return s_started ? true : triada_wifi_init();
+}
+
+/* ------------------------------------------------------------------ */
+/* Connection                                                          */
+/* ------------------------------------------------------------------ */
+
+bool triada_wifi_connect(const char* ssid, const char* pass, uint32_t timeout_ms) {
+    if (!ssid || ssid[0] == '\0') {
+        return false;
+    }
+    const size_t ssid_len = strnlen(ssid, TRIADA_WIFI_SSID_MAX_LEN + 1);
+    if (ssid_len > TRIADA_WIFI_SSID_MAX_LEN) {
+        return false;
+    }
+    const size_t pass_len = pass ? strnlen(pass, TRIADA_WIFI_PASS_MAX_LEN + 1) : 0;
+    if (pass_len > TRIADA_WIFI_PASS_MAX_LEN) {
+        return false;
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = TRIADA_WIFI_CONNECT_TIMEOUT_DEFAULT_MS;
+    }
+    if (!ensure_started()) {
+        return false;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return false;
+    }
+
+    bool ok = false;
+
+    /* Leave any previous association first (also drops promiscuous mode). */
+    disconnect_locked();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    wifi_config_t wifi_cfg;
+    memset(&wifi_cfg, 0, sizeof(wifi_cfg));
+    memcpy(wifi_cfg.sta.ssid, ssid, ssid_len);
+    if (pass_len > 0) {
+        memcpy(wifi_cfg.sta.password, pass, pass_len);
+        /* Minimum-security threshold only: the AP decides what is actually
+         * negotiated (WPA/WPA2/WPA3). WIFI_AUTH_WPA_WPA2_PSK ranks above
+         * plain WPA2 in the IDF enum and makes ordinary WPA2 APs fail with
+         * "no AP found with compatible security"; WPA_PSK is the safe floor. */
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
+    } else {
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    }
+    /* PMF-capable-but-optional supports WPA2/WPA3 transition networks. */
+    wifi_cfg.sta.pmf_cfg.capable = true;
+    wifi_cfg.sta.pmf_cfg.required = false;
+    /* Accept both SAE password-element methods for WPA3 + transition APs. */
+    wifi_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err == ESP_OK) {
+        s_last_reason = 0;
+        s_sta_connected = false;
+        s_got_ip = false;
+        xEventGroupClearBits(s_events, EV_CONNECTED | EV_GOT_IP);
+        err = esp_wifi_connect();
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "connect setup failed: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+
+    /* Wait for association + DHCP lease inside the caller's budget. */
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    int retries = 0;
+    for (;;) {
+        const EventBits_t bits = xEventGroupGetBits(s_events);
+        if ((bits & (EV_CONNECTED | EV_GOT_IP)) == (EV_CONNECTED | EV_GOT_IP)) {
+            ok = true;
+            break;
+        }
+        if (reason_is_auth_fail(s_last_reason)) {
+            break; /* credentials rejected: retries cannot help */
+        }
+        if (!s_sta_connected && s_last_reason != 0 && !reason_is_local_leave(s_last_reason) &&
+            retries < CONNECT_MAX_RETRIES) {
+            retries++; /* driver gave up early (e.g. NO_AP_FOUND): retry */
+            s_last_reason = 0;
+            esp_wifi_connect();
+        }
+        if ((xTaskGetTickCount() - start) >= budget) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(CONNECT_POLL_MS));
+    }
+
+    if (!ok) {
+        disconnect_locked(); /* drop the half-open association */
+        ESP_LOGW(TAG, "connect failed (last reason=%u)", (unsigned)s_last_reason);
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+void triada_wifi_disconnect(void) {
+    if (!s_started || !s_lock) {
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return;
+    }
+    disconnect_locked();
+    xSemaphoreGive(s_lock);
+}
+
+bool triada_wifi_is_connected(void) {
+    return s_started && s_sta_connected && s_got_ip;
+}
+
+uint8_t triada_wifi_last_disconnect_reason(void) {
+    return s_last_reason;
+}
+
+/* ------------------------------------------------------------------ */
+/* SNTP                                                                */
+/* ------------------------------------------------------------------ */
+
+/* Anything after 2020-01-01 UTC counts as a synchronized wall clock. */
+static bool system_time_is_sane(void) {
+    return time(NULL) > (time_t)1577836800;
+}
+
+bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
+    if (!triada_wifi_is_connected()) {
+        return false;
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
+    }
+
+    esp_netif_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(TRIADA_WIFI_SNTP_SERVER);
+    esp_err_t err = esp_netif_sntp_init(&sntp_cfg);
+    if (err == ESP_ERR_INVALID_STATE) {
+        /* Already initialized by a previous call: reuse the instance. */
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "sntp init: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    err = esp_netif_sntp_start();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "sntp start: %s", esp_err_to_name(err));
+        esp_netif_sntp_deinit();
+        return false;
+    }
+
+    err = esp_netif_sntp_sync_wait((uint32_t)pdMS_TO_TICKS(timeout_ms));
+    const bool ok = (err == ESP_OK) && system_time_is_sane();
+    esp_netif_sntp_deinit();
+    if (!ok) {
+        ESP_LOGW(TAG, "sntp sync did not complete in %lu ms", (unsigned long)timeout_ms);
+    }
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scan                                                                */
+/* ------------------------------------------------------------------ */
+
+/* Scan buffer cap: WiFi-visible AP count is realistically below this, and
+ * it bounds the heap block (sizeof(wifi_ap_record_t) is ~90 bytes). */
+#define SCAN_RECORDS_MAX 50
+
+/* Run a blocking all-channel scan and copy up to max_records raw driver
+ * records into records[]. Returns the record count or -1. */
+static int scan_collect(wifi_ap_record_t* records, uint16_t max_records) {
+    if (!records || max_records == 0) {
+        return -1;
+    }
+    if (!ensure_started()) {
+        return -1;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return -1;
+    }
+
+    const wifi_scan_config_t scan_cfg = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0, /* all channels */
+        .show_hidden = true,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+    };
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true); /* blocks ~2 s */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan start: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_lock);
+        return -1;
+    }
+
+    uint16_t found = 0;
+    esp_wifi_scan_get_ap_num(&found);
+    uint16_t want = (found > max_records) ? max_records : found;
+    uint16_t got = 0;
+    if (want > 0) {
+        got = want;
+        if (esp_wifi_scan_get_ap_records(&got, records) != ESP_OK) {
+            got = 0;
+        }
+    }
+    esp_wifi_clear_ap_list(); /* release entries we did not consume */
+    xSemaphoreGive(s_lock);
+    return (int)got;
+}
+
+static void copy_ssid(const uint8_t src[TRIADA_WIFI_SSID_MAX_LEN], char dst[TRIADA_WIFI_SSID_MAX_LEN + 1]) {
+    memcpy(dst, src, TRIADA_WIFI_SSID_MAX_LEN);
+    dst[TRIADA_WIFI_SSID_MAX_LEN] = '\0';
+}
+
+static void record_to_ap(const wifi_ap_record_t* rec, triada_wifi_ap_t* ap) {
+    copy_ssid(rec->ssid, ap->ssid);
+    ap->rssi = rec->rssi;
+    ap->channel = rec->primary;
+    ap->authmode = (uint8_t)rec->authmode;
+}
+
+/* Sort by RSSI descending. Works for both triada_wifi_ap_t and
+ * triada_wifi_ap_ext_t arrays: `ap` is the first member of the ext struct,
+ * so the element pointers alias its embedded triada_wifi_ap_t. */
+static int ap_cmp_rssi(const void* a, const void* b) {
+    const triada_wifi_ap_t* x = (const triada_wifi_ap_t*)a;
+    const triada_wifi_ap_t* y = (const triada_wifi_ap_t*)b;
+    if (x->rssi != y->rssi) {
+        return (int)y->rssi - (int)x->rssi; /* strongest first */
+    }
+    return (int)x->channel - (int)y->channel; /* deterministic ties */
+}
+
+int triada_wifi_scan(triada_wifi_ap_t* out, size_t max) {
+    if (!out || max == 0) {
+        return -1;
+    }
+    if (max > (size_t)SCAN_RECORDS_MAX) {
+        max = SCAN_RECORDS_MAX;
+    }
+    wifi_ap_record_t* records = malloc(max * sizeof(wifi_ap_record_t));
+    if (!records) {
+        return -1;
+    }
+    const int count = scan_collect(records, (uint16_t)max);
+    int result = -1;
+    if (count >= 0) {
+        for (int i = 0; i < count; i++) {
+            record_to_ap(&records[i], &out[i]);
+        }
+        qsort(out, (size_t)count, sizeof(triada_wifi_ap_t), ap_cmp_rssi);
+        result = count;
+    }
+    free(records);
+    return result;
+}
+
+int triada_wifi_scan_ex(triada_wifi_ap_ext_t* out, size_t max) {
+    if (!out || max == 0) {
+        return -1;
+    }
+    if (max > (size_t)SCAN_RECORDS_MAX) {
+        max = SCAN_RECORDS_MAX;
+    }
+    wifi_ap_record_t* records = malloc(max * sizeof(wifi_ap_record_t));
+    if (!records) {
+        return -1;
+    }
+    const int count = scan_collect(records, (uint16_t)max);
+    int result = -1;
+    if (count >= 0) {
+        for (int i = 0; i < count; i++) {
+            record_to_ap(&records[i], &out[i].ap);
+            memcpy(out[i].bssid, records[i].bssid, TRIADA_WIFI_MAC_LEN);
+        }
+        qsort(out, (size_t)count, sizeof(triada_wifi_ap_ext_t), ap_cmp_rssi);
+        result = count;
+    }
+    free(records);
+    return result;
+}
+
+/* Fresh scan + BSSID lookup, used to resolve the target AP channel.
+ * Returns true and sets *channel_out when the BSSID was seen. */
+static bool find_ap_channel(const uint8_t bssid[TRIADA_WIFI_MAC_LEN], uint8_t* channel_out) {
+    if (!bssid || !channel_out) {
+        return false;
+    }
+    wifi_ap_record_t* records = malloc(SCAN_RECORDS_MAX * sizeof(wifi_ap_record_t));
+    if (!records) {
+        return false;
+    }
+    bool found = false;
+    const int count = scan_collect(records, (uint16_t)SCAN_RECORDS_MAX);
+    for (int i = 0; i < count; i++) {
+        if (memcmp(records[i].bssid, bssid, TRIADA_WIFI_MAC_LEN) == 0) {
+            *channel_out = records[i].primary;
+            found = true;
+            break;
+        }
+    }
+    free(records);
+    return found;
+}
+
+/* ------------------------------------------------------------------ */
+/* Promiscuous client discovery                                        */
+/* ------------------------------------------------------------------ */
+
+static void track_client(const uint8_t mac[TRIADA_WIFI_MAC_LEN]) {
+    for (int i = 0; i < s_clients.list_count; i++) {
+        if (triada_wifi_mac_equal(mac, s_clients.list[i])) {
+            return;
+        }
+    }
+    if (s_clients.list_count >= CLIENT_TRACKED_MAX) {
+        return;
+    }
+    memcpy(s_clients.list[s_clients.list_count], mac, TRIADA_WIFI_MAC_LEN);
+    s_clients.list_count++;
+}
+
+/* Promiscuous RX callback (WiFi task context): classify data frames and
+ * enqueue the associated STA MAC for the capturing task. */
+static void rx_cb(void* buf, wifi_promiscuous_pkt_type_t type) {
+    if (type != WIFI_PKT_DATA) {
+        return;
+    }
+    const wifi_promiscuous_pkt_t* pkt = (const wifi_promiscuous_pkt_t*)buf;
+    if (!pkt) {
+        return;
+    }
+    const size_t len = (size_t)pkt->rx_ctrl.sig_len;
+    if (len < 24) {
+        return;
+    }
+
+    triada_wifi_frame_info_t info;
+    if (!triada_wifi_parse_frame(pkt->payload, len, &info)) {
+        return;
+    }
+    uint8_t sta[TRIADA_WIFI_MAC_LEN];
+    uint8_t bss[TRIADA_WIFI_MAC_LEN];
+    if (!triada_wifi_frame_station(&info, sta, bss)) {
+        return;
+    }
+    if (s_clients.filter_active && !triada_wifi_mac_equal(bss, s_clients.target_bssid)) {
+        return;
+    }
+
+    const uint32_t next = (s_clients.ring_wr + 1) % CLIENT_RING_SIZE;
+    if (next == s_clients.ring_rd) {
+        return; /* ring full: drop, the listener keeps up in practice */
+    }
+    memcpy(s_clients.ring[s_clients.ring_wr].mac, sta, TRIADA_WIFI_MAC_LEN);
+    s_clients.ring[s_clients.ring_wr].rssi = pkt->rx_ctrl.rssi;
+    s_clients.ring_wr = next;
+}
+
+int triada_wifi_ap_clients(const uint8_t bssid[TRIADA_WIFI_MAC_LEN],
+                           uint8_t (*clients)[TRIADA_WIFI_MAC_LEN],
+                           size_t max_clients,
+                           uint32_t listen_ms) {
+    if (!bssid || !clients || max_clients == 0) {
+        return -1;
+    }
+    if (triada_wifi_mac_equal(bssid, triada_wifi_mac_broadcast)) {
+        return -1; /* a concrete target AP is required */
+    }
+    if (!ensure_started()) {
+        return -1;
+    }
+
+    uint8_t channel = 0;
+    if (!find_ap_channel(bssid, &channel)) {
+        ESP_LOGW(TAG, "ap clients: target bssid not in scan results");
+        return -1;
+    }
+
+    /* Promiscuous monitoring needs a free radio: leave any association. */
+    triada_wifi_disconnect();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return -1;
+    }
+
+    memset((void*)&s_clients, 0, sizeof(s_clients));
+    memcpy(s_clients.target_bssid, bssid, TRIADA_WIFI_MAC_LEN);
+    s_clients.filter_active = true;
+
+    const wifi_promiscuous_filter_t data_only = {.filter_mask = WIFI_PROMIS_FILTER_MASK_DATA};
+    esp_wifi_set_promiscuous_filter(&data_only);
+    esp_wifi_set_promiscuous_rx_cb(rx_cb);
+    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(true);
+    xSemaphoreGive(s_lock);
+
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(listen_ms);
+    do {
+        while (s_clients.ring_rd != s_clients.ring_wr) {
+            const client_evt_t ev = s_clients.ring[s_clients.ring_rd];
+            s_clients.ring_rd = (s_clients.ring_rd + 1) % CLIENT_RING_SIZE;
+            track_client(ev.mac);
+        }
+        vTaskDelay(pdMS_TO_TICKS(CLIENT_POLL_MS));
+    } while ((xTaskGetTickCount() - start) < budget);
+
+    /* Restore the radio: promiscuous off, callback detached, default filter. */
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) == pdTRUE) {
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(NULL);
+        const wifi_promiscuous_filter_t all = {
+            .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_CTRL |
+                           WIFI_PROMIS_FILTER_MASK_DATA,
+        };
+        esp_wifi_set_promiscuous_filter(&all);
+        xSemaphoreGive(s_lock);
+    }
+
+    const int count = s_clients.list_count;
+    const int written = (count > (int)max_clients) ? (int)max_clients : count;
+    for (int i = 0; i < written; i++) {
+        memcpy(clients[i], s_clients.list[i], TRIADA_WIFI_MAC_LEN);
+    }
+    ESP_LOGI(TAG, "ap clients: %u found on ch %u", (unsigned)count, (unsigned)channel);
+    return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* Deauthentication                                                    */
+/* ------------------------------------------------------------------ */
+
+int triada_wifi_deauth(const uint8_t bssid[TRIADA_WIFI_MAC_LEN],
+                       const uint8_t* clients,
+                       size_t count,
+                       uint32_t burst_ms) {
+    if (!bssid) {
+        return -1;
+    }
+    if (!ensure_started()) {
+        return -1;
+    }
+    uint8_t channel = 0;
+    if (!find_ap_channel(bssid, &channel)) {
+        ESP_LOGW(TAG, "deauth: target bssid not in scan results");
+        return -1;
+    }
+    return triada_wifi_deauth_ex(bssid, channel, clients, count, burst_ms);
+}
+
+int triada_wifi_deauth_ex(const uint8_t bssid[TRIADA_WIFI_MAC_LEN],
+                          uint8_t channel,
+                          const uint8_t* clients,
+                          size_t count,
+                          uint32_t burst_ms) {
+    if (!bssid || channel < 1 || channel > 14) {
+        return -1;
+    }
+    if (!ensure_started()) {
+        return -1;
+    }
+
+    /* Raw TX on a foreign channel cannot share the radio with a connected
+     * STA: leave any association first. */
+    triada_wifi_disconnect();
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return -1;
+    }
+    esp_wifi_set_promiscuous_rx_cb(NULL);
+    /* esp_wifi_80211_tx is accepted on a started STA interface; enabling
+     * promiscuous mode keeps the radio parked on the chosen channel for the
+     * burst (standard practice, see component README). */
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    xSemaphoreGive(s_lock);
+
+    const bool broadcast = (!clients || count == 0);
+    uint8_t frame[TRIADA_WIFI_DEAUTH_FRAME_LEN];
+    uint32_t sent = 0;
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(burst_ms);
+
+    do {
+        const size_t targets = broadcast ? 1 : count;
+        for (size_t i = 0; i < targets; i++) {
+            const uint8_t* dest =
+                broadcast ? triada_wifi_mac_broadcast : &clients[i * TRIADA_WIFI_MAC_LEN];
+            triada_wifi_build_deauth_frame(frame, dest, bssid, TRIADA_WIFI_DEAUTH_REASON);
+
+            esp_err_t err = esp_wifi_80211_tx(WIFI_IF_STA, frame, TRIADA_WIFI_DEAUTH_FRAME_LEN, true);
+            for (int retry = 0; err == ESP_ERR_NO_MEM && retry < DEAUTH_TX_RETRY; retry++) {
+                vTaskDelay(1); /* let the driver TX ring drain, then retry */
+                err = esp_wifi_80211_tx(WIFI_IF_STA, frame, TRIADA_WIFI_DEAUTH_FRAME_LEN, true);
+            }
+            if (err == ESP_OK) {
+                sent++;
+            } else {
+                ESP_LOGD(TAG, "80211_tx: %s", esp_err_to_name(err));
+            }
+            vTaskDelay(pdMS_TO_TICKS(TRIADA_WIFI_DEAUTH_TX_PERIOD_MS));
+        }
+    } while ((xTaskGetTickCount() - start) < budget);
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) == pdTRUE) {
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(NULL);
+        xSemaphoreGive(s_lock);
+    }
+    ESP_LOGI(TAG, "deauth: %lu frames sent (bssid ch %u)", (unsigned long)sent, (unsigned)channel);
+    return (int)sent;
+}
