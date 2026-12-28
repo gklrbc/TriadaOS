@@ -8,9 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+
+#include "esp_log.h"
 
 #include "triada_board.h"
+
+static const char* TAG = "FilesApp";
 
 #define FILES_MAX_ENTRIES 96
 #define FILES_PATH_CAP 128
@@ -39,11 +42,11 @@ static int s_prev_scroll;
 static int s_prev_lines;
 
 static TriadaScreen* files_preview_screen(void);
+static char s_full_path[224];
 
 static bool files_show_preview(TriadaUi* ui, const FileEntry* fe) {
-    char full[256];
-    snprintf(full, sizeof(full), "%.127s/%.100s", s_path, fe->name);
-    FILE* f = fopen(full, "rb");
+    snprintf(s_full_path, sizeof(s_full_path), "%.127s/%.90s", s_path, fe->name);
+    FILE* f = fopen(s_full_path, "rb");
     if(!f) {
         triada_ui_toast(ui, "Cannot open file");
         return false;
@@ -72,17 +75,44 @@ static bool files_show_preview(TriadaUi* ui, const FileEntry* fe) {
     return true;
 }
 
-static int files_cmp(const void* a, const void* b) {
-    const FileEntry* fa = (const FileEntry*)a;
-    const FileEntry* fb = (const FileEntry*)b;
-    if(fa->dir != fb->dir) return fa->dir ? -1 : 1;
-    return strcasecmp(fa->name, fb->name);
+static char files_lower(char c) {
+    if(c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+/* Case-insensitive name compare (no libc locale / strcasecmp needed). */
+static int files_name_cmp(const char* a, const char* b) {
+    while(*a && *b) {
+        char ca = files_lower(*a++);
+        char cb = files_lower(*b++);
+        if(ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
+    }
+    return (int)(unsigned char)files_lower(*a) - (int)(unsigned char)files_lower(*b);
+}
+
+/* Insertion sort: dirs first, then case-insensitive name. n <= 96. */
+static void files_sort(void) {
+    for(int i = 1; i < s_count; i++) {
+        FileEntry key = s_entries[i];
+        int j = i - 1;
+        while(j >= 0) {
+            const FileEntry* a = &s_entries[j];
+            bool key_first;
+            if(a->dir != key.dir) key_first = key.dir;
+            else key_first = files_name_cmp(key.name, a->name) < 0;
+            if(!key_first) break;
+            s_entries[j + 1] = s_entries[j];
+            j--;
+        }
+        s_entries[j + 1] = key;
+    }
 }
 
 static void files_reload(TriadaUi* ui) {
     s_count = 0;
     s_note[0] = '\0';
-    snprintf(s_title, sizeof(s_title), "%s", s_path);
+    snprintf(s_title, sizeof(s_title), "%.130s", s_path);
+    ESP_LOGI(TAG, "reload '%s'", s_path);
 
     if(!triada_board_sd_present()) {
         snprintf(s_note, sizeof(s_note), "No SD card");
@@ -100,25 +130,40 @@ static void files_reload(TriadaUi* ui) {
     }
     struct dirent* e;
     while((e = readdir(d)) != NULL && s_count < FILES_MAX_ENTRIES) {
-        if(strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        const char* nm = e->d_name;
+        if(!nm[0] || strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
         FileEntry* fe = &s_entries[s_count];
-        snprintf(fe->name, sizeof(fe->name), "%.63s", e->d_name);
-        char full[256];
-        snprintf(full, sizeof(full), "%.127s/%.100s", s_path, e->d_name);
-        struct stat st;
-        if(stat(full, &st) == 0) {
-            fe->dir = S_ISDIR(st.st_mode);
-            fe->size = (uint32_t)st.st_size;
-        } else {
+        snprintf(fe->name, sizeof(fe->name), "%.63s", nm);
+        /* vfs_fat fills d_type (DT_DIR / DT_REG) during readdir; fall back to
+         * probing the directory only when the filesystem reports unknown. */
+        if(e->d_type == DT_DIR) {
+            fe->dir = true;
+        } else if(e->d_type == DT_REG) {
             fe->dir = false;
-            fe->size = 0;
+        } else {
+            snprintf(s_full_path, sizeof(s_full_path), "%.127s/%.90s", s_path, nm);
+            DIR* sub = opendir(s_full_path);
+            fe->dir = (sub != NULL);
+            if(sub) closedir(sub);
+        }
+        fe->size = 0;
+        if(!fe->dir) {
+            snprintf(s_full_path, sizeof(s_full_path), "%.127s/%.90s", s_path, nm);
+            FILE* f = fopen(s_full_path, "rb");
+            if(f) {
+                fseek(f, 0, SEEK_END);
+                long sz = ftell(f);
+                fclose(f);
+                if(sz > 0) fe->size = (uint32_t)sz;
+            }
         }
         s_count++;
     }
     closedir(d);
-    if(s_count > 1) qsort(s_entries, (size_t)s_count, sizeof(FileEntry), files_cmp);
+    files_sort();
     ui_list_init(&s_list, s_count, apps_rows(ui));
     if(ui) ui->dirty = true;
+    ESP_LOGI(TAG, "listed %d entries", s_count);
 }
 
 static void files_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -205,7 +250,7 @@ static void files_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     const TriadaTheme* th = ui->th;
     TriadaRect r = ui_content_rect(ui);
     const int y0 = r.y + 3;
-    char head[140];
+    static char head[140];
     snprintf(head, sizeof(head), "SD:%s", s_path + strlen(TRIADA_SD_MOUNT));
     gfx_text_clip(c, 8, y0, TRIADA_SCREEN_W - 16, head, th->font_text, th->accent_hi);
     if(s_count == 0) {

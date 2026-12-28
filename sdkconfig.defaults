@@ -31,7 +31,10 @@ CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 
 CONFIG_FREERTOS_HZ=1000
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# The whole UI runs in app_main's task; SD/FATFS, RMT and redraw chains are
+# deep enough that 8 KiB was too tight (stack canary panics on some screens).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
 
 # No PHY calibration data stored in NVS (avoids flash stalls with PSRAM/BT).
 CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=n

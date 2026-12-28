@@ -16,6 +16,7 @@
 
 #include "triada_wifi.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -30,6 +31,11 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+
+#include "lwip/ip_addr.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+#include <sys/time.h>
 
 #define TAG "triada_wifi"
 
@@ -409,12 +415,77 @@ uint8_t triada_wifi_last_disconnect_reason(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* SNTP                                                                */
+/* SNTP (raw UDP NTP client)                                           */
 /* ------------------------------------------------------------------ */
 
 /* Anything after 2020-01-01 UTC counts as a synchronized wall clock. */
 static bool system_time_is_sane(void) {
     return time(NULL) > (time_t)1577836800;
+}
+
+/* One NTPv3 client exchange over a lwIP UDP socket. Numeric hosts bypass DNS
+ * (ipaddr_aton); hostnames are resolved with getaddrinfo. The system time is
+ * NOT modified here. */
+static bool ntp_query(const char* host, uint32_t timeout_ms, struct timeval* out) {
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(123);
+    ip_addr_t ip;
+    if (ipaddr_aton(host, &ip)) {
+        dst.sin_addr.s_addr = ip.u_addr.ip4.addr;
+    } else {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        struct addrinfo* res = NULL;
+        if (getaddrinfo(host, "123", &hints, &res) != 0 || res == NULL) {
+            ESP_LOGW(TAG, "SNTP: cannot resolve %s", host);
+            return false;
+        }
+        memcpy(&dst, res->ai_addr, sizeof(struct sockaddr_in));
+        freeaddrinfo(res);
+    }
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) {
+        ESP_LOGW(TAG, "SNTP: socket() failed (%d)", errno);
+        return false;
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000u);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t pkt[48];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x1B; /* LI=0, VN=3, Mode=3 (client) */
+    bool ok = false;
+    if (sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&dst, sizeof(dst)) ==
+        (int)sizeof(pkt)) {
+        uint8_t rx[48];
+        int n = recvfrom(sock, rx, sizeof(rx), 0, NULL, NULL);
+        if (n >= 48 && (rx[0] & 0x07) == 4 && rx[1] != 0) {
+            uint32_t secs = ((uint32_t)rx[40] << 24) | ((uint32_t)rx[41] << 16) |
+                            ((uint32_t)rx[42] << 8) | (uint32_t)rx[43];
+            uint32_t frac = ((uint32_t)rx[44] << 24) | ((uint32_t)rx[45] << 16) |
+                            ((uint32_t)rx[46] << 8) | (uint32_t)rx[47];
+            if (secs > 2208988800UL + 1577836800UL) { /* after 2020-01-01 */
+                out->tv_sec = (time_t)(secs - 2208988800UL);
+                out->tv_usec = (suseconds_t)(((uint64_t)frac * 1000000ULL) >> 32);
+                ok = true;
+            }
+        } else if (n < 0) {
+            ESP_LOGW(TAG, "SNTP: %s no reply (%d)", host, errno);
+        } else {
+            ESP_LOGW(TAG, "SNTP: %s bad reply (n=%d)", host, n);
+        }
+    } else {
+        ESP_LOGW(TAG, "SNTP: sendto %s failed (%d)", host, errno);
+    }
+    close(sock);
+    return ok;
 }
 
 bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
@@ -425,32 +496,30 @@ bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
         timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
     }
 
-    /* Hostname plus numeric fallbacks: SNTP still works when DNS is broken.
-     * Requires CONFIG_LWIP_SNTP_MAX_SERVERS >= 3 (sdkconfig.defaults). */
-    esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-        3, ESP_SNTP_SERVER_LIST(TRIADA_WIFI_SNTP_SERVER, "162.159.200.1", "216.239.35.0"));
-    esp_err_t err = esp_netif_sntp_init(&sntp_cfg);
-    if (err == ESP_ERR_INVALID_STATE) {
-        /* Already initialized by a previous call: reuse the instance. */
-    } else if (err != ESP_OK) {
-        ESP_LOGE(TAG, "sntp init: %s", esp_err_to_name(err));
-        return false;
-    }
+    /* Numeric servers first (work without DNS), then the hostname. Each gets
+     * an equal slice of the overall budget. */
+    static const char* const k_servers[] = {
+        "162.159.200.1", /* time.cloudflare.com */
+        "216.239.35.0",  /* time.google.com */
+        "129.6.15.28",   /* time-a-g.nist.gov */
+        TRIADA_WIFI_SNTP_SERVER,
+    };
+    uint32_t per = timeout_ms / (uint32_t)(sizeof(k_servers) / sizeof(k_servers[0]));
+    if (per < 1500u) per = 1500u;
+    if (per > 4000u) per = 4000u;
 
-    err = esp_netif_sntp_start();
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "sntp start: %s", esp_err_to_name(err));
-        esp_netif_sntp_deinit();
-        return false;
+    for (size_t i = 0; i < sizeof(k_servers) / sizeof(k_servers[0]); i++) {
+        struct timeval tv;
+        memset(&tv, 0, sizeof(tv));
+        if (ntp_query(k_servers[i], per, &tv)) {
+            settimeofday(&tv, NULL);
+            const bool sane = system_time_is_sane();
+            ESP_LOGI(TAG, "SNTP synced via %s (epoch %ld)", k_servers[i], (long)tv.tv_sec);
+            return sane;
+        }
     }
-
-    err = esp_netif_sntp_sync_wait((uint32_t)pdMS_TO_TICKS(timeout_ms));
-    const bool ok = (err == ESP_OK) && system_time_is_sane();
-    esp_netif_sntp_deinit();
-    if (!ok) {
-        ESP_LOGW(TAG, "sntp sync did not complete in %lu ms", (unsigned long)timeout_ms);
-    }
-    return ok;
+    ESP_LOGW(TAG, "SNTP failed: no server answered within %lu ms", (unsigned long)timeout_ms);
+    return false;
 }
 
 /* ------------------------------------------------------------------ */

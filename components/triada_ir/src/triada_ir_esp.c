@@ -35,6 +35,8 @@
 #include "driver/rmt_rx.h"
 #include "driver/rmt_tx.h"
 #include "esp_attr.h"
+#include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -63,131 +65,53 @@ static rmt_symbol_word_t s_jam_sym[IR_JAM_SYMBOLS];
 /* TX (GPIO17)                                                         */
 /* ------------------------------------------------------------------ */
 
-static rmt_channel_handle_t s_tx_chan = NULL;
-static rmt_encoder_handle_t s_tx_enc = NULL;
-static bool s_tx_enabled = false;
-static uint32_t s_tx_carrier_hz = 0;
-static float s_tx_duty = -1.0f;
+#define IR_TX_MAX_SYMBOLS 600
+
+typedef struct {
+    rmt_symbol_word_t* symbols;
+    size_t capacity;
+    size_t count;
+    bool half;
+} ir_tx_emitter_t;
 
 static float ir_clamp_duty(float duty) {
     if (duty <= 0.01f || duty > 0.99f) return 0.33f;
     return duty;
 }
 
-static void tx_teardown(void) {
-    if (s_tx_chan) {
-        if (s_tx_enabled) {
-            rmt_disable(s_tx_chan);
-            s_tx_enabled = false;
+/* Append one level phase (us) to the symbol list, splitting durations that
+ * exceed the 15-bit RMT half-word limit. A zero duration is read by the RMT
+ * as end-of-frame, so zero-length phases become 1 us. */
+static bool ir_tx_emit_phase(ir_tx_emitter_t* e, uint32_t duration, bool level) {
+    if (duration == 0) duration = 1;
+    size_t chunks = (duration + IR_RMT_MAX_TICK - 1u) / IR_RMT_MAX_TICK;
+    size_t free_halves = (e->capacity - e->count) * 2u - (e->half ? 1u : 0u);
+    if (chunks > free_halves) return false;
+    while (duration > 0) {
+        uint32_t chunk = duration > IR_RMT_MAX_TICK ? IR_RMT_MAX_TICK : duration;
+        duration -= chunk;
+        if (!e->half) {
+            e->symbols[e->count].duration0 = (uint16_t)chunk;
+            e->symbols[e->count].level0 = level ? 1 : 0;
+            e->half = true;
+        } else {
+            e->symbols[e->count].duration1 = (uint16_t)chunk;
+            e->symbols[e->count].level1 = level ? 1 : 0;
+            e->count++;
+            e->half = false;
         }
-        rmt_del_channel(s_tx_chan);
-        s_tx_chan = NULL;
-    }
-    if (s_tx_enc) {
-        rmt_del_encoder(s_tx_enc);
-        s_tx_enc = NULL;
-    }
-    s_tx_carrier_hz = 0;
-    s_tx_duty = -1.0f;
-}
-
-/* Create (once) and configure the TX channel for the requested carrier. */
-static bool tx_ensure(uint32_t carrier_hz, float duty) {
-    if (!s_tx_chan) {
-        rmt_tx_channel_config_t cfg = {
-            .gpio_num = (gpio_num_t)TRIADA_IR_TX_GPIO,
-            .clk_src = RMT_CLK_SRC_DEFAULT,
-            .resolution_hz = IR_RMT_RESOLUTION_HZ,
-            .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
-            .trans_queue_depth = 4, /* IDF rejects 0 for TX channels */
-        };
-        if (rmt_new_tx_channel(&cfg, &s_tx_chan) != ESP_OK) {
-            ESP_LOGE(TAG, "TX channel creation failed");
-            s_tx_chan = NULL;
-            return false;
-        }
-        rmt_copy_encoder_config_t enc_cfg = {};
-        if (rmt_new_copy_encoder(&enc_cfg, &s_tx_enc) != ESP_OK) {
-            ESP_LOGE(TAG, "copy encoder creation failed");
-            rmt_del_channel(s_tx_chan);
-            s_tx_chan = NULL;
-            return false;
-        }
-        s_tx_carrier_hz = 0;
-        s_tx_duty = -1.0f;
-    }
-
-    if (!s_tx_enabled) {
-        if (rmt_enable(s_tx_chan) != ESP_OK) {
-            ESP_LOGE(TAG, "TX enable failed");
-            return false;
-        }
-        s_tx_enabled = true;
-        s_tx_carrier_hz = 0; /* carrier must be (re)applied after enable */
-        s_tx_duty = -1.0f;
-    }
-
-    /* Apply the carrier only when the requested parameters change; the RMT
-     * carrier hardware modulates the marks, symbols carry the envelope. */
-    float duty_c = ir_clamp_duty(duty);
-    if (s_tx_carrier_hz != carrier_hz || s_tx_duty != duty_c) {
-        if (rmt_disable(s_tx_chan) != ESP_OK) return false;
-        s_tx_enabled = false;
-        rmt_carrier_config_t carrier = {
-            .frequency_hz = carrier_hz, /* 0 disables the carrier */
-            .duty_cycle = duty_c,
-        };
-        if (rmt_apply_carrier(s_tx_chan, &carrier) != ESP_OK) {
-            ESP_LOGE(TAG, "apply carrier failed");
-            return false;
-        }
-        if (rmt_enable(s_tx_chan) != ESP_OK) {
-            ESP_LOGE(TAG, "TX re-enable failed");
-            return false;
-        }
-        s_tx_enabled = true;
-        s_tx_carrier_hz = carrier_hz;
-        s_tx_duty = duty_c;
     }
     return true;
 }
 
-/* Convert a mark/space duration list into RMT symbols. Durations longer than
- * IR_RMT_MAX_TICK are emitted as consecutive same-level half-words (the level
- * does not change across the symbol boundary). */
-static bool ir_timings_to_symbols(const uint16_t* tim, size_t count, rmt_symbol_word_t** out_syms,
-                                  size_t* out_n) {
-    size_t chunks = 0;
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t d = tim[i];
-        if (d == 0) continue;
-        chunks += (d + IR_RMT_MAX_TICK - 1) / IR_RMT_MAX_TICK;
-    }
-    size_t need = (chunks + 1) / 2 + 1; /* pairs of chunks per symbol */
-    rmt_symbol_word_t* syms = malloc(need * sizeof(rmt_symbol_word_t));
-    if (!syms) return false;
-
-    size_t n = 0;
-    int level = 1; /* list starts with a mark */
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t d = tim[i];
-        if (d == 0) continue;
-        while (d > 0) {
-            uint32_t c1 = (d > IR_RMT_MAX_TICK) ? IR_RMT_MAX_TICK : d;
-            d -= c1;
-            uint32_t c2 = (d > IR_RMT_MAX_TICK) ? IR_RMT_MAX_TICK : d;
-            d -= c2;
-            syms[n].level0 = (uint8_t)level;
-            syms[n].duration0 = (uint16_t)c1;
-            syms[n].level1 = (uint8_t)level;
-            syms[n].duration1 = (uint16_t)c2;
-            ++n;
-        }
-        level = !level;
-    }
-    *out_syms = syms;
-    *out_n = n;
-    return true;
+/* Fill the unused second half of the last symbol so every half-word is
+ * defined (a zero duration means end-of-transmission). */
+static void ir_tx_emit_flush(ir_tx_emitter_t* e) {
+    if (!e->half) return;
+    e->symbols[e->count].duration1 = 1;
+    e->symbols[e->count].level1 = 0;
+    e->count++;
+    e->half = false;
 }
 
 bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrier_hz, float duty) {
@@ -196,33 +120,72 @@ bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrie
         ESP_LOGW(TAG, "TX blocked: jammer owns GPIO17");
         return false;
     }
-    if (!tx_ensure(carrier_hz, duty)) return false;
 
-    rmt_symbol_word_t* syms = NULL;
-    size_t sym_n = 0;
-    if (!ir_timings_to_symbols(timings_us, count, &syms, &sym_n)) return false;
-
-    uint32_t total_us = 0;
-    for (size_t i = 0; i < count; ++i) total_us += timings_us[i];
-
-    rmt_transmit_config_t tx_cfg = {
-        .loop_count = 0,
-        .flags =
-            {
-                .eot_level = 0, /* idle low after the frame */
-            },
-    };
-    esp_err_t err = rmt_transmit(s_tx_chan, s_tx_enc, syms, sym_n * sizeof(rmt_symbol_word_t),
-                                 &tx_cfg);
-    if (err == ESP_OK) {
-        rmt_tx_wait_all_done(s_tx_chan, (int)(total_us / 1000u) + 100);
+    rmt_symbol_word_t* syms = (rmt_symbol_word_t*)heap_caps_malloc(
+        IR_TX_MAX_SYMBOLS * sizeof(rmt_symbol_word_t), MALLOC_CAP_8BIT);
+    if (!syms) return false;
+    ir_tx_emitter_t em = {.symbols = syms, .capacity = IR_TX_MAX_SYMBOLS, .count = 0, .half = false};
+    bool ok = true;
+    bool level = true; /* the timing list always starts with a mark */
+    for (size_t i = 0; i < count; i++) {
+        if (!ir_tx_emit_phase(&em, timings_us[i], level)) {
+            ok = false;
+            break;
+        }
+        level = !level;
     }
-    free(syms);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "transmit failed");
+    if (ok) ir_tx_emit_flush(&em);
+    if (!ok || em.count == 0) {
+        heap_caps_free(syms);
         return false;
     }
-    return true;
+
+    /* Channel lifecycle mirrors the proven Momentum IR HAL: fresh TX channel,
+     * carrier applied, copy encoder, enable, one gapless transaction for the
+     * whole packet, then tear down. */
+    rmt_channel_handle_t chan = NULL;
+    rmt_encoder_handle_t enc = NULL;
+    rmt_tx_channel_config_t chan_cfg = {
+        .gpio_num = (gpio_num_t)TRIADA_IR_TX_GPIO,
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = IR_RMT_RESOLUTION_HZ,
+        .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
+        .trans_queue_depth = 4,
+    };
+    esp_err_t err = rmt_new_tx_channel(&chan_cfg, &chan);
+    if (err == ESP_OK) {
+        rmt_carrier_config_t carrier = {
+            .frequency_hz = carrier_hz,
+            .duty_cycle = ir_clamp_duty(duty),
+            .flags = {.polarity_active_low = false, .always_on = false},
+        };
+        err = rmt_apply_carrier(chan, &carrier);
+    }
+    if (err == ESP_OK) {
+        rmt_copy_encoder_config_t enc_cfg = {0};
+        err = rmt_new_copy_encoder(&enc_cfg, &enc);
+    }
+    if (err == ESP_OK) err = rmt_enable(chan);
+    if (err == ESP_OK) {
+        rmt_transmit_config_t tx_cfg = {
+            .loop_count = 0,
+            .flags = {.eot_level = 0},
+        };
+        err = rmt_transmit(chan, enc, syms, em.count * sizeof(rmt_symbol_word_t), &tx_cfg);
+        if (err == ESP_OK) {
+            err = rmt_tx_wait_all_done(chan, -1);
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "IR TX failed: %s", esp_err_to_name(err));
+    }
+    if (chan) {
+        rmt_disable(chan);
+        if (enc) rmt_del_encoder(enc);
+        rmt_del_channel(chan);
+    }
+    heap_caps_free(syms);
+    return err == ESP_OK;
 }
 
 bool triada_ir_tx_send_signal(const triada_ir_signal_t* sig, uint8_t repeats) {
@@ -246,8 +209,7 @@ bool triada_ir_tx_send_signal(const triada_ir_signal_t* sig, uint8_t repeats) {
             carrier = sig->frequency ? sig->frequency : 38000;
             duty = (sig->duty_cycle > 0.0f && sig->duty_cycle <= 1.0f) ? sig->duty_cycle : 0.33f;
         } else {
-            carrier = triada_ir_protocol_frequency_hz(
-                triada_ir_protocol_by_name(sig->protocol));
+            carrier = triada_ir_protocol_frequency_hz(triada_ir_protocol_by_name(sig->protocol));
             duty = 0.33f;
         }
         for (uint8_t r = 0; r < repeats && ok; ++r) {
@@ -319,6 +281,9 @@ bool triada_ir_rx_start(void) {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = IR_RMT_RESOLUTION_HZ,
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
+        .flags = {
+            .invert_in = true, /* IR receiver output is active-low */
+        },
     };
     if (rmt_new_rx_channel(&cfg, &s_rx_chan) != ESP_OK) {
         ESP_LOGE(TAG, "RX channel creation failed");
@@ -365,7 +330,7 @@ size_t triada_ir_rx_poll(uint16_t* out_us, size_t max, bool* overflow) {
     if (overflow) *overflow = false;
     if (!s_rx_chan || !out_us || max == 0) return 0;
 
-    uint16_t local[IR_RX_STAGE_DUR];
+    static uint16_t local[IR_RX_STAGE_DUR];
     size_t n = 0;
     bool ov = false;
     bool ready = false;
@@ -441,12 +406,6 @@ static uint32_t ir_jam_rand(uint32_t* state) {
 bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) {
     if (s_jam_chan) return true; /* already running */
 
-    if (s_tx_chan) {
-        /* The jammer owns GPIO17 while active; the TX channel is recreated
-         * lazily by triada_ir_tx_send() after the jammer stops. */
-        tx_teardown();
-    }
-
     if (carrier_hz == 0) carrier_hz = 38000;
     if (carrier_hz < 10000u) carrier_hz = 10000u;
     if (carrier_hz > 100000u) carrier_hz = 100000u;
@@ -464,29 +423,26 @@ bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) {
         return false;
     }
 
-    rmt_copy_encoder_config_t enc_cfg = {};
-    if (rmt_new_copy_encoder(&enc_cfg, &s_jam_enc) != ESP_OK ||
-        rmt_enable(s_jam_chan) != ESP_OK) {
+    rmt_carrier_config_t carrier = {
+        .frequency_hz = carrier_hz,
+        .duty_cycle = 0.33f,
+        .flags = {.polarity_active_low = false, .always_on = false},
+    };
+    if (rmt_apply_carrier(s_jam_chan, &carrier) != ESP_OK) {
+        ESP_LOGE(TAG, "jammer carrier failed");
+        rmt_del_channel(s_jam_chan);
+        s_jam_chan = NULL;
+        return false;
+    }
+
+    rmt_copy_encoder_config_t enc_cfg = {0};
+    if (rmt_new_copy_encoder(&enc_cfg, &s_jam_enc) != ESP_OK || rmt_enable(s_jam_chan) != ESP_OK) {
         ESP_LOGE(TAG, "jammer setup failed");
         if (s_jam_enc) {
             rmt_del_encoder(s_jam_enc);
             s_jam_enc = NULL;
         }
         rmt_del_channel(s_jam_chan);
-        s_jam_chan = NULL;
-        return false;
-    }
-
-    rmt_carrier_config_t carrier = {
-        .frequency_hz = carrier_hz,
-        .duty_cycle = 0.33f,
-    };
-    if (rmt_apply_carrier(s_jam_chan, &carrier) != ESP_OK) {
-        ESP_LOGE(TAG, "jammer carrier failed");
-        rmt_disable(s_jam_chan);
-        rmt_del_encoder(s_jam_enc);
-        rmt_del_channel(s_jam_chan);
-        s_jam_enc = NULL;
         s_jam_chan = NULL;
         return false;
     }

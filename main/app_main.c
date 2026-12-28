@@ -5,6 +5,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <nvs_flash.h>
@@ -151,10 +152,15 @@ void app_main(void) {
         ESP_LOGE(TAG, "UI allocation failed");
         return;
     }
+    ESP_LOGI(TAG, "reset reason=%d, free heap=%u, psram=%u, main stack headroom=%u B",
+             (int)esp_reset_reason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     triada_board_flush(triada_ui_framebuffer(ui));
 
     bool low_bat_warn = false;
     uint32_t low_bat_ms = 0;
+    uint32_t last_stat_ms = triada_board_millis();
 
     while(1) {
         TriadaKey key;
@@ -189,6 +195,14 @@ void app_main(void) {
 
         if(triada_ui_tick(ui)) {
             triada_board_flush(triada_ui_framebuffer(ui));
+        }
+        /* Periodic health line over USB-Serial-JTAG (min stack headroom seen). */
+        uint32_t now_ms = triada_board_millis();
+        if((now_ms - last_stat_ms) >= 300000u) {
+            last_stat_ms = now_ms;
+            ESP_LOGI(TAG, "health: stack headroom=%u B, heap=%u B",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         }
         vTaskDelay(pdMS_TO_TICKS(4));
     }

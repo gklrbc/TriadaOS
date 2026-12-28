@@ -15,7 +15,8 @@ press Reset while holding UP.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
 - **Sub-GHz (CC1101)**: RSSI spectrum (64 points around the active frequency) with
-  **spectrogram/waterfall** view (SEL toggles Bars/WF), record/replay OOK (290–930 MHz),
+  **spectrogram/waterfall** view (classic heat palette; SEL toggles Bars/WF), **Frequency
+  Analyzer** (peak frequency + dBm with sub-step interpolation), record/replay OOK (290–930 MHz),
   save captured signals as Flipper `.sub` (RAW / static protocols), on-device protocol analyzer
   (Princeton/PWM, CAME 12/24, Nice FLO, GateTX, Linear: TE, bits, key, repeats, inverted polarity),
   PWM brute force (bits, TE, start key, count, repeats), `.sub` browser/replay + analyze from file

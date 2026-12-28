@@ -304,6 +304,7 @@ static bool sg_write_freq_locked(triada_subghz_t* dev, uint32_t freq_hz) {
 /* ------------------------------------------------------------------ */
 
 bool triada_subghz_init(triada_subghz_t* dev, const triada_subghz_transport_t* t) {
+    (void)sg_read_reg; /* generic single-register read helper */
     if (dev == NULL || t == NULL || t->spi_txrx == NULL) {
         return false;
     }
