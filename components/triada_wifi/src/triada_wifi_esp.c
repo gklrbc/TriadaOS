@@ -425,7 +425,7 @@ bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
         timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
     }
 
-    esp_netif_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(TRIADA_WIFI_SNTP_SERVER);
+    esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(TRIADA_WIFI_SNTP_SERVER);
     esp_err_t err = esp_netif_sntp_init(&sntp_cfg);
     if (err == ESP_ERR_INVALID_STATE) {
         /* Already initialized by a previous call: reuse the instance. */

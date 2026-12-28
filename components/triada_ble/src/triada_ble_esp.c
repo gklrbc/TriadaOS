@@ -434,8 +434,7 @@ int triada_ble_scan(triada_ble_dev_t* out, size_t max, uint32_t duration_ms)
      * 100 ms interval / 100 ms window, no duplicates filter: sightings
      * refresh RSSI/names and deduplication happens in handle_disc(). */
     memset(&disc, 0, sizeof(disc));
-    disc.itvl_min = SCAN_ITVL_UNITS;
-    disc.itvl_max = SCAN_ITVL_UNITS;
+    disc.itvl = SCAN_ITVL_UNITS;
     disc.window = SCAN_WINDOW_UNITS;
     disc.filter_policy = 0;
     disc.limited = 0;

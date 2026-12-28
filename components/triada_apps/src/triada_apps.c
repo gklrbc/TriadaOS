@@ -12,8 +12,10 @@ int apps_rows(TriadaUi* ui) {
 }
 
 void triada_apps_register(void) {
+    triada_ui_register_app(TRIADA_APP_SUBGHZ, app_subghz_screen);
     triada_ui_register_app(TRIADA_APP_WIFI, app_wifi_screen);
     triada_ui_register_app(TRIADA_APP_NRF24, app_nrf24_screen);
     triada_ui_register_app(TRIADA_APP_BLE, app_ble_screen);
+    triada_ui_register_app(TRIADA_APP_IR, app_ir_screen);
     triada_ui_register_app(TRIADA_APP_FILES, app_files_screen);
 }

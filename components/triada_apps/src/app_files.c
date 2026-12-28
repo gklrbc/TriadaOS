@@ -58,9 +58,9 @@ static void files_reload(TriadaUi* ui) {
     while((e = readdir(d)) != NULL && s_count < FILES_MAX_ENTRIES) {
         if(strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         FileEntry* fe = &s_entries[s_count];
-        snprintf(fe->name, sizeof(fe->name), "%s", e->d_name);
+        snprintf(fe->name, sizeof(fe->name), "%.63s", e->d_name);
         char full[256];
-        snprintf(full, sizeof(full), "%s/%s", s_path, e->d_name);
+        snprintf(full, sizeof(full), "%.127s/%.100s", s_path, e->d_name);
         struct stat st;
         if(stat(full, &st) == 0) {
             fe->dir = S_ISDIR(st.st_mode);
@@ -115,7 +115,7 @@ static bool files_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKe
         if(fe->dir) {
             size_t len = strlen(s_path);
             if(len + 1 + strlen(fe->name) < sizeof(s_path)) {
-                snprintf(s_path + len, sizeof(s_path) - len, "/%s", fe->name);
+                snprintf(s_path + len, sizeof(s_path) - len, "/%.63s", fe->name);
                 files_reload(ui);
             }
         } else {

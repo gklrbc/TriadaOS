@@ -8,32 +8,41 @@
   (железо, структура, соглашения, контракты backend-компонентов, образ/Dual Boot).
 - Создан репозиторий **https://github.com/gklrbc/TriadaOS** (public, MIT).
 
-### Сабагенты (`zai-coding-plan/glm-5.3-flash`, только backend, без UI/эмулятора)
-- **A — `triada_nrf24`**: пишет (`include/triada_nrf24.h`, `src/triada_nrf24_core.c`, тесты).
-- **B — `triada_subghz`**: дважды поймал `Rate limit reached for requests` (z.ai coding plan),
-  файлов пока нет — перезапущу, когда освободится квота (или напишу сам).
-- **C — `triada_ir`**: в работе.
-- **D — `triada_wifi`**: пишет (`include/`, `src/triada_wifi_{core,esp}.c`, тесты).
-- **E — `triada_ble`**: пишет (`include/`, `src/triada_ble_{core,esp}.c`, тесты).
+### Backend-компоненты (сабагенты `zai-coding-plan/glm-5.3-flash`, host-тесты MSVC)
+- **A — `triada_nrf24`** — готово: спектр RPD, джеммер (7 пресетов, стратегии AUTO/CW/CW_REUSE/FLOOD/NOACK_SPAM),
+  BLE-спам через nRF24, diag; тесты 557 проверок.
+- **B — `triada_subghz`** — несколько попыток упали с `Rate limit reached for requests`; перезапущен.
+- **C — `triada_ir`** — готово: Flipper `.ir`, NEC/NECext/Samsung32/SIRC12/15/20/RC5/RC5X/RC6/RAW,
+  RMT TX/RX, IR-джеммер; host-тесты прошли.
+- **D — `triada_wifi`** — готово: парсер `wifi.txt`, STA connect/disconnect, SNTP, скан, deauth
+  (promiscuous RX + `esp_wifi_80211_tx`); тесты 113 проверок.
+- **E — `triada_ble`** — готово: NimBLE scan + BLE spam (Apple/Google/Samsung/Microsoft/Random/All);
+  тесты 146 проверок.
 
-### Main-агент: UI-каркас + эмулятор (сделано)
-- `components/triada_gfx`: canvas 320×170 RGB565, примитивы, 1bpp-шрифты (small 14px, medium 20px,
-  big 44px), генератор шрифтов `tools/fonts/gen_fonts.py`.
-- `components/triada_ui` — **модульный UI**:
-  - `triada_ui_theme.[ch]` — вся палитра/метрики/роли шрифтов в `TriadaTheme` (смена темы = смена
-    структуры, без правки экранов); тема по умолчанию `triada_theme_dark_blue`.
-  - `triada_ui_core.c` — стек экранов, переходы (wipe + синий акцент), статус-бар, футер,
-    тосты, модальный confirm, роутинг ввода.
-  - `triada_ui_list.c` — переиспользуемый виджет списка (выделение, скроллбар, label/value).
-  - Экраны отдельными файлами: `scr_desktop.c` (часы, дата, анимированный логотип, батарея %, SD),
-    `scr_menu.c`, `scr_system.c` (батарея/яркость/таймауты/строки/SD/память/версия/сброс),
-    `scr_selftest.c`, `triada_ui_apps.c` (реестр приложений + generic-страницы-заглушки).
-  - Подключение реальных экранов приложений — одна функция `triada_ui_app_screen(app)`.
-- `tools/emulator` — Win32-эмулятор (без зависимостей, MSVC `build.bat`): окно 320×170 ×3,
-  клавиатура, `--shot file.bmp --keys "..."` для скриншотов. Собирается, сняты скриншоты
-  desktop/menu/system/page/confirm — UI выглядит как задумано.
+### UI (`triada_gfx` + `triada_ui`) — модульный, тёмная тема с синим акцентом
+- `triada_ui_theme.[ch]` — вся палитра/метрики/шрифты в `TriadaTheme` (тема меняется одной структурой).
+- `triada_ui_core.c` — стек экранов, wipe-переходы с синей полосой, статус-бар, футер, тосты,
+  модальный confirm; `triada_ui_list.c` — виджет списка; экраны: `scr_desktop.c`, `scr_menu.c`,
+  `scr_system.c`, `scr_selftest.c`, `triada_ui_apps.c` (реестр приложений + `triada_ui_register_app()`).
+- Десктоп: часы 44px, дата, **анимированное лого TriadaOS** (три вращающиеся дуги вокруг монограммы T),
+  виджеты батареи (%) и SD, футер-подсказки.
+- `tools/emulator` — Win32-эмулятор (MSVC `build.bat`), окно 320×170 ×3 + `--shot out.bmp --keys "..."`.
+
+### Прошивка (Main)
+- `triada_board` — i80 ST7789 (10 МГц, vendor init, GAP_Y 35, RGB565 byte-swap, DMA-стрипы 8 строк),
+  LEDC-подсветка, кнопки (UP hold = Back, SEL hold = OK long, DW repeat, SEL+UP/DW = Left/Right),
+  общая SPI2 (CC1101 4 МГц, nRF24 4 МГц, SD SDSPI 4 МГц), АКБ NCR18650B (median 5 + EMA, USB-порог 4.35 В),
+  SD `/sdcard` + `/ext/triadaos/settings.cfg`, self-test, дим через 180 с, deep sleep через 300 с
+  (wake: UP/GPIO16 — единственный RTC-пин кнопок на ESP32-S3).
+- `main/app_main.c` — NVS, board init, platform hooks, главный цикл (опрос кнопок → UI tick → flush).
+- `triada_apps` — реальные экраны: **WiFi** (SNTP/скан/deauth), **2.4 GHz** (спектр 125 каналов,
+  джеммер с пресетами/стратегиями и счётчиком хопов, nRF24 BLE spam, diag), **BLE** (скан, спам),
+  **Infrared** (learn/send/save `.ir`, библиотека `/ext/infrared`, джеммер), **Files** (браузер SD).
+- `build_merged_triadaos.bat` → `build_triada/triadaos_merged.bin` (DIO: bootloader@0x0, pt@0x8000, app@0x20000).
+- Правки под IDF 5.4.1 в бэкендах: `esp_sntp_config_t` (wifi), `disc.itvl` (NimBLE), NimBLE роли
+  CENTRAL/PERIPHERAL включены (иначе `ble_gap.c` IDF не компилируется).
 
 ### Дальше
-- ESP-IDF каркас (`CMakeLists.txt`, `sdkconfig.defaults`, `partitions.csv`, `build_merged_triadaos.bat`).
-- `triada_board`: i80-дисплей, кнопки, SPI2 (SD/CC1101/nRF24), АКБ ADC, сон; `main` + `triada_sys`.
-- Ревью и интеграция backend'ов A/D/E/C, перезапуск B.
+- Дождаться сборки образа; проверить на железе через Momentum Dual Boot.
+- SubGHz (`triada_subghz`) — дождаться сабагента B (или написать самому) + экран Sub-GHz.
+- Тест на устройстве: дисплей, кнопки, SD, АКБ, WiFi SNTP, nRF24 джеммер/спектр.
