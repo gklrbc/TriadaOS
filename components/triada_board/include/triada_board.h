@@ -12,11 +12,12 @@ extern "C" {
 
 #define TRIADAOS_VERSION "v0.1.0"
 
+/* The card is mounted at /sdcard; folders are at the card root, matching the
+ * Momentum/Flipper layout seen on a PC (F:\firmware, F:\subghz, F:\infrared). */
 #define TRIADA_SD_MOUNT "/sdcard"
-#define TRIADA_EXT_DIR "/sdcard/ext"
-#define TRIADA_APP_DIR "/sdcard/ext/triadaos"
-#define TRIADA_SETTINGS_PATH "/sdcard/ext/triadaos/settings.cfg"
-#define TRIADA_WIFI_CREDS_PATH "/sdcard/ext/triadaos/wifi.txt"
+#define TRIADA_APP_DIR "/sdcard/triadaos"
+#define TRIADA_SETTINGS_PATH "/sdcard/triadaos/settings.cfg"
+#define TRIADA_WIFI_CREDS_PATH "/sdcard/triadaos/wifi.txt"
 
 /* Initialise power enable, shared SPI2 bus, display (i80 ST7789), backlight,
  * buttons, battery ADC, SD card. Returns true if the display came up. */

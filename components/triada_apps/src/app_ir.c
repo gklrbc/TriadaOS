@@ -13,7 +13,7 @@
 #include "triada_board.h"
 #include "triada_ir.h"
 
-#define IR_DIR "/sdcard/ext/infrared"
+#define IR_DIR "/sdcard/infrared"
 #define IR_MAX_SIGS 24
 #define IR_MAX_FILES 32
 #define IR_FILE_MAX 16384
@@ -55,8 +55,6 @@ static void ir_save_signal(TriadaUi* ui, triada_ir_signal_t* sig) {
         triada_ui_toast(ui, "No SD card");
         return;
     }
-    mkdir(TRIADA_SD_MOUNT "/ext", 0777);
-    mkdir(TRIADA_APP_DIR, 0777);
     mkdir(IR_DIR, 0777);
 
     char path[128];

@@ -220,8 +220,6 @@ static sdmmc_card_t* s_card;
 static bool s_sd_tried;
 
 static void mkdir_app_dir(void) {
-    mkdir(TRIADA_SD_MOUNT "/ext", 0777);
-    mkdir(TRIADA_EXT_DIR, 0777);
     mkdir(TRIADA_APP_DIR, 0777);
 }
 

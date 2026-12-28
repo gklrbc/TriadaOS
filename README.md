@@ -41,9 +41,13 @@ press Reset while holding UP.
 
 ## SD card layout
 
-- `/ext/triadaos/settings.cfg` — settings (`brightness=`, `dim_sec=`, `sleep_sec=`, `list_rows=`).
-- `/ext/triadaos/wifi.txt` — `ssid=...` / `password=...` for SNTP time sync and deauth.
-- `/ext/subghz/` — Flipper `.sub` files; `/ext/infrared/` — Flipper `.ir` files.
+On the card (as seen on a PC) the folders sit at the root, like Momentum/Flipper
+(inside the firmware the card is mounted at `/sdcard`):
+
+- `/triadaos/settings.cfg` — settings (`brightness=`, `dim_sec=`, `sleep_sec=`, `list_rows=`).
+- `/triadaos/wifi.txt` — `ssid=...` / `password=...` for SNTP time sync and deauth.
+- `/subghz/` — Flipper `.sub` files; `/infrared/` — Flipper `.ir` files.
+- `/firmware/` — firmware images for Momentum Dual Boot (`triadaos_merged.bin`).
 
 ## Controls
 

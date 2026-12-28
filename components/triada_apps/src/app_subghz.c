@@ -666,7 +666,7 @@ static TriadaScreen* sg_read_screen(void) {
 /* .sub files                                                                */
 /* ------------------------------------------------------------------------- */
 
-#define SG_DIR "/sdcard/ext/subghz"
+#define SG_DIR "/sdcard/subghz"
 
 static char s_files[SG_SUB_MAX_FILES][64];
 static int s_file_count;
