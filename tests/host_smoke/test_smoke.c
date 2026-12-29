@@ -364,19 +364,31 @@ static void tour_ir(void) {
 
 static void tour_subghz(void) {
     open_app(0);
-    k_ok(); /* Spectrum */
-    advance(400);
-    k_ok(); /* bars <-> waterfall */
+    /* Spectrum (bars) */
+    k_ok();
+    advance(500);
     k_left();
     k_right();
-    advance(300);
+    advance(200);
     k_back();
     advance(260);
+    /* RF Spectrogram */
     k_down();
-    k_ok(); /* Read / replay */
+    k_ok();
+    advance(500);
+    k_right();
+    k_left();
+    k_ok(); /* pause */
+    advance(200);
+    k_ok(); /* resume */
+    advance(500);
+    k_back();
+    advance(260);
+    /* Read / replay */
+    k_down();
+    k_ok();
     advance(300);
     sweep_list(6);
-    /* go back to Record row and record some frames */
     for(int i = 0; i < 6; i++) k_up();
     k_down();
     k_ok(); /* start recording */
@@ -393,32 +405,34 @@ static void tour_subghz(void) {
     advance(150);
     k_back();
     advance(260);
+    /* Analyzer */
     k_down();
-    k_ok(); /* Analyzer */
+    k_ok();
     advance(300);
     k_back();
     advance(260);
+    /* Brute force */
     k_down();
-    k_ok(); /* Brute force */
+    k_ok();
     advance(300);
     sweep_list(6);
-    k_ok(); /* start brute */
+    k_ok(); /* start */
     advance(500);
     k_ok(); /* stop */
     advance(150);
+    k_back();
+    advance(260);
+    /* Frequency analyzer */
+    k_down();
+    k_ok();
+    advance(500);
     k_left();
     k_right();
     k_back();
     advance(260);
+    /* .sub files */
     k_down();
-    k_ok(); /* Frequency analyzer */
-    advance(400);
-    k_left();
-    k_right();
-    k_back();
-    advance(260);
-    k_down();
-    k_ok(); /* .sub files */
+    k_ok();
     advance(300);
     k_ok(); /* file -> detail */
     advance(300);
@@ -430,8 +444,9 @@ static void tour_subghz(void) {
     advance(260);
     k_back();
     advance(260);
+    /* chip status */
     k_down();
-    k_ok(); /* chip status */
+    k_ok();
     advance(200);
     k_back();
     advance(260);

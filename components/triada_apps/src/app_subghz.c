@@ -114,6 +114,7 @@ static bool sg_replay_signal(triada_subghz_signal_t* sig, uint8_t repeats) {
 
 enum {
     SG_ITEM_SPECTRUM = 0,
+    SG_ITEM_SPECTROGRAM,
     SG_ITEM_READ,
     SG_ITEM_ANALYZER,
     SG_ITEM_BRUTE,
@@ -126,6 +127,7 @@ enum {
 static TriadaList s_menu_list;
 
 static TriadaScreen* sg_spectrum_screen(void);
+static TriadaScreen* sg_ms_screen(void);
 static TriadaScreen* sg_read_screen(void);
 static TriadaScreen* sg_analyzer_screen(void);
 static TriadaScreen* sg_brute_screen(void);
@@ -157,6 +159,9 @@ static bool sg_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         switch((int)s_menu_list.sel) {
         case SG_ITEM_SPECTRUM:
             ui_push(ui, sg_spectrum_screen(), +1);
+            break;
+        case SG_ITEM_SPECTROGRAM:
+            ui_push(ui, sg_ms_screen(), +1);
             break;
         case SG_ITEM_READ:
             ui_push(ui, sg_read_screen(), +1);
@@ -196,6 +201,10 @@ static void sg_menu_row(
     switch(index) {
     case SG_ITEM_SPECTRUM:
         snprintf(label, label_cap, "Spectrum (RSSI)");
+        value[0] = '\0';
+        break;
+    case SG_ITEM_SPECTROGRAM:
+        snprintf(label, label_cap, "RF Spectrogram");
         value[0] = '\0';
         break;
     case SG_ITEM_READ:
@@ -256,43 +265,17 @@ static TriadaScreen k_sg_menu = {
 };
 
 /* ------------------------------------------------------------------------- */
-/* Spectrum: 64 RSSI points around the active frequency + spectrogram        */
+/* Spectrum: swept-RSSI bars around the active frequency (calibrated)        */
 /* ------------------------------------------------------------------------- */
 
-#define SG_WF_ROWS 40
+#define SG_SPEC_CHUNK 16
 
 static int8_t s_spec_dbm[SG_SPEC_POINTS];
+static int8_t s_spec_tmp[SG_SPEC_POINTS];
 static float s_spec_hold[SG_SPEC_POINTS];
-static uint32_t s_spec_last_ms;
-static uint8_t s_wf[SG_WF_ROWS][SG_SPEC_POINTS];
-static int s_wf_head;
-static int s_spec_mode; /* 0 = bars, 1 = spectrogram */
+static int s_spec_done;
 static int s_spec_peak_dbm;
 
-static void sg_spec_reset(void) {
-    memset(s_spec_dbm, -100, sizeof(s_spec_dbm));
-    for(int i = 0; i < SG_SPEC_POINTS; i++) s_spec_hold[i] = 0.0f;
-    memset(s_wf, 0, sizeof(s_wf));
-    s_wf_head = 0;
-    s_spec_last_ms = 0;
-    s_spec_peak_dbm = -100;
-}
-
-static void sg_spectrum_enter(TriadaScreen* scr, TriadaUi* ui) {
-    (void)scr;
-    sg_ensure();
-    if(s_dev_ready) {
-        triada_subghz_set_band(&s_dev, s_band);
-        triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
-        s_dev.settle_us = 900; /* covers IDLE->RX autocal (~700 us) per point */
-    }
-    sg_spec_reset();
-    ui->dirty = true;
-}
-
-/* Scan window: +/- 1.5 MHz around the active frequency (band centre or the
- * custom frequency from Read/Replay), 64 points at ~48 kHz spacing so an
- * OOK remote lights up several adjacent columns. */
 static void sg_spec_window(uint32_t* lo, uint32_t* hi) {
     uint32_t center = sg_effective_freq();
     const uint32_t half = 1500000u;
@@ -304,35 +287,56 @@ static void sg_spec_window(uint32_t* lo, uint32_t* hi) {
     *hi = b;
 }
 
-/* Classic heat ramp: bg -> blue -> cyan -> green -> yellow -> red -> white. */
-static uint16_t sg_wf_color(const TriadaTheme* th, uint8_t v) {
-    if(v == 0) return th->bg;
-    if(v >= 15) return TRIADA_RGB565(255, 255, 255);
-    static const uint16_t stops[6] = {
-        TRIADA_RGB565(24, 32, 170), TRIADA_RGB565(20, 120, 255), TRIADA_RGB565(0, 210, 235),
-        TRIADA_RGB565(40, 225, 110), TRIADA_RGB565(250, 225, 45), TRIADA_RGB565(245, 55, 25),
-    };
-    int x = (int)v - 1; /* 0..13 */
-    int idx = x * 5 / 13;
-    int frac = ((x * 5) % 13) * 255 / 13;
-    if(idx >= 5) return gfx_mix(stops[5], TRIADA_RGB565(255, 255, 255), (uint8_t)frac);
-    return gfx_mix(stops[idx], stops[idx + 1], (uint8_t)frac);
+static void sg_spectrum_reset_state(void) {
+    memset(s_spec_dbm, -100, sizeof(s_spec_dbm));
+    memset(s_spec_tmp, -100, sizeof(s_spec_tmp));
+    for(int i = 0; i < SG_SPEC_POINTS; i++) s_spec_hold[i] = 0.0f;
+    s_spec_done = 0;
+    s_spec_peak_dbm = -100;
 }
 
-static void sg_spec_do_scan(void) {
+static void sg_spectrum_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    sg_ensure();
+    if(s_dev_ready) triada_subghz_spec_configure(&s_dev, false);
+    sg_spectrum_reset_state();
+    ui->dirty = true;
+}
+
+static void sg_spectrum_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(s_dev_ready) {
+        triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
+        triada_subghz_set_band(&s_dev, s_band);
+    }
+}
+
+static bool sg_spectrum_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    (void)ui;
+    (void)now_ms;
+    if(!s_dev_ready) return false;
     uint32_t lo = 0, hi = 0;
     sg_spec_window(&lo, &hi);
-    if(hi <= lo) return;
-    uint32_t step = (hi - lo) / (SG_SPEC_POINTS - 1);
-    if(step < 1000u) step = 1000u;
-    int8_t tmp[SG_SPEC_POINTS];
-    memset(tmp, -110, sizeof(tmp));
-    size_t n = triada_subghz_spectrum_scan(&s_dev, lo, hi, step, tmp, SG_SPEC_POINTS);
-    if(n == 0) return;
+    if(hi <= lo) return false;
 
+    int chunk = 0;
+    while(chunk < SG_SPEC_CHUNK && s_spec_done < SG_SPEC_POINTS) {
+        int i = s_spec_done;
+        uint32_t f = lo + (uint32_t)(((uint64_t)(hi - lo) * (uint64_t)i) / (SG_SPEC_POINTS - 1));
+        int8_t dbm = -100;
+        if(!triada_subghz_spec_measure(&s_dev, f, &dbm, NULL, 2000)) dbm = -100;
+        s_spec_tmp[i] = dbm;
+        s_spec_done++;
+        chunk++;
+    }
+    if(s_spec_done < SG_SPEC_POINTS) return false;
+
+    s_spec_done = 0;
     int peak = -100;
     for(int i = 0; i < SG_SPEC_POINTS; i++) {
-        int8_t v = (i < (int)n) ? tmp[i] : -100;
+        int8_t v = s_spec_tmp[i];
         s_spec_dbm[i] = v;
         if((int)v > peak) peak = (int)v;
         float f = ((float)v + 100.0f) / 70.0f; /* -100..-30 dBm -> 0..1 */
@@ -341,50 +345,25 @@ static void sg_spec_do_scan(void) {
         if(f >= s_spec_hold[i]) s_spec_hold[i] = f;
         else s_spec_hold[i] += (f - s_spec_hold[i]) * 0.35f;
     }
-    if(peak > s_spec_peak_dbm || (s_spec_last_ms == 0)) s_spec_peak_dbm = peak;
-
-    /* push a spectrogram column */
-    uint8_t* row = s_wf[s_wf_head];
-    for(int i = 0; i < SG_SPEC_POINTS; i++) {
-        int v = ((int)s_spec_dbm[i] + 100) * 3 / 14; /* -100..-30 -> 0..15 */
-        if(v < 0) v = 0;
-        if(v > 15) v = 15;
-        row[i] = (uint8_t)v;
-    }
-    s_wf_head = (s_wf_head + 1) % SG_WF_ROWS;
-}
-
-static bool sg_spectrum_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
-    (void)scr;
-    (void)ui;
-    if(!s_dev_ready) return false;
-    if(s_spec_last_ms != 0 && (now_ms - s_spec_last_ms) < 130u) return false;
-    s_spec_last_ms = now_ms;
-    sg_spec_do_scan();
+    s_spec_peak_dbm = peak;
     return true;
 }
 
 static bool sg_spectrum_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
     if(!s_dev_ready) return false;
-    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
+    if(ev != TRIADA_KEY_SHORT) return false;
+    if(key == TRIADA_KEY_LEFT) {
         s_band = sg_band_cycle(-1);
         s_custom_freq_hz = 0;
-        triada_subghz_set_band(&s_dev, s_band);
-        sg_spec_reset();
+        sg_spectrum_reset_state();
         ui->dirty = true;
         return true;
     }
-    if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
+    if(key == TRIADA_KEY_RIGHT) {
         s_band = sg_band_cycle(+1);
         s_custom_freq_hz = 0;
-        triada_subghz_set_band(&s_dev, s_band);
-        sg_spec_reset();
-        ui->dirty = true;
-        return true;
-    }
-    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
-        s_spec_mode = !s_spec_mode;
+        sg_spectrum_reset_state();
         ui->dirty = true;
         return true;
     }
@@ -405,51 +384,30 @@ static void sg_spectrum_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     uint32_t lo = 0, hi = 0;
     sg_spec_window(&lo, &hi);
     const int x0 = 8, span = 304;
-    const int top = r.y + 22; /* graph area top */
+    const int top = r.y + 22;
     const int bottom = r.y + 102;
 
-    /* header */
     char head[48];
     snprintf(head, sizeof(head), "%s  %.2f MHz", triada_subghz_band_name(s_band),
              (double)sg_effective_freq() / 1000000.0);
-    gfx_text_clip(c, 8, r.y + 4, 210, head, th->font_text, th->accent_hi);
-    const char* mode = s_spec_mode ? "WF" : "BARS";
+    gfx_text_clip(c, 8, r.y + 4, 230, head, th->font_text, th->accent_hi);
+    const char* mode = "BARS";
     gfx_text(c, TRIADA_SCREEN_W - 8 - gfx_text_width(mode, th->font_text), r.y + 4, mode,
              th->font_text, th->dim);
 
-    if(s_spec_mode == 0) {
-        /* bar graph (peak-hold decay) */
-        gfx_hline(c, x0 - 2, bottom + 1, span + 4, th->border);
-        for(int i = 0; i < SG_SPEC_POINTS; i++) {
-            int x = x0 + i * span / SG_SPEC_POINTS;
-            int nx = x0 + (i + 1) * span / SG_SPEC_POINTS;
-            int w = nx - x > 1 ? nx - x : 2;
-            int h = 2 + (int)(s_spec_hold[i] * (float)(bottom - top) + 0.5f);
-            uint16_t col = th->border;
-            if(s_spec_hold[i] > 0.85f) col = th->accent_hi;
-            else if(s_spec_hold[i] > 0.55f) col = th->accent;
-            else if(s_spec_hold[i] > 0.2f) col = th->accent_lo;
-            gfx_fill_rect(c, x, bottom - h, w, h, col);
-        }
-    } else {
-        /* spectrogram: newest line on top, history scrolls down */
-        int row_h_px = (bottom - top) / SG_WF_ROWS; /* 2 px */
-        int used_h = row_h_px * SG_WF_ROWS;
-        int ybase = top + ((bottom - top) - used_h) / 2;
-        gfx_fill_rect(c, x0 - 1, ybase - 1, span + 2, used_h + 2, th->border);
-        for(int row = 0; row < SG_WF_ROWS; row++) {
-            int idx = (s_wf_head - 1 - row + SG_WF_ROWS * 2) % SG_WF_ROWS;
-            const uint8_t* data = s_wf[idx];
-            int y = ybase + row * row_h_px;
-            for(int i = 0; i < SG_SPEC_POINTS; i++) {
-                int x = x0 + i * span / SG_SPEC_POINTS;
-                int nx = x0 + (i + 1) * span / SG_SPEC_POINTS;
-                gfx_fill_rect(c, x, y, nx - x, row_h_px, sg_wf_color(th, data[i]));
-            }
-        }
+    gfx_hline(c, x0 - 2, bottom + 1, span + 4, th->border);
+    for(int i = 0; i < SG_SPEC_POINTS; i++) {
+        int x = x0 + i * span / SG_SPEC_POINTS;
+        int nx = x0 + (i + 1) * span / SG_SPEC_POINTS;
+        int w = nx - x > 1 ? nx - x : 2;
+        int h = 2 + (int)(s_spec_hold[i] * (float)(bottom - top) + 0.5f);
+        uint16_t col = th->border;
+        if(s_spec_hold[i] > 0.85f) col = th->accent_hi;
+        else if(s_spec_hold[i] > 0.55f) col = th->accent;
+        else if(s_spec_hold[i] > 0.2f) col = th->accent_lo;
+        gfx_fill_rect(c, x, bottom - h, w, h, col);
     }
 
-    /* footer scale */
     char ltxt[24], rtxt[24], ptxt[24];
     snprintf(ltxt, sizeof(ltxt), "%.2f", (double)lo / 1000000.0);
     snprintf(rtxt, sizeof(rtxt), "%.2f MHz", (double)hi / 1000000.0);
@@ -464,6 +422,7 @@ static void sg_spectrum_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
 static const TriadaScreenOps k_sg_spectrum_ops = {
     .name = "subghz-spectrum",
     .enter = sg_spectrum_enter,
+    .exit = sg_spectrum_exit,
     .input = sg_spectrum_input,
     .draw = sg_spectrum_draw,
     .tick = sg_spectrum_tick,
@@ -472,11 +431,264 @@ static const TriadaScreenOps k_sg_spectrum_ops = {
 static TriadaScreen k_sg_spectrum = {
     .ops = &k_sg_spectrum_ops,
     .title = "Sub-GHz spectrum",
-    .hints = "SEL bars/WF  LEFT/RIGHT band  hold UP back",
+    .hints = "LEFT/RIGHT band   hold UP back",
 };
 
 static TriadaScreen* sg_spectrum_screen(void) {
     return &k_sg_spectrum;
+}
+
+/* ------------------------------------------------------------------------- */
+/* RF Spectrogram — ported from Momentum's subghz_spectrogram (worker + view) */
+/* ------------------------------------------------------------------------- */
+
+#define SG_MS_BINS 128
+#define SG_MS_ROWS 108
+#define SG_MS_TOP_Y 39
+#define SG_MS_FOOTER_Y 147
+#define SG_MS_CHUNK 16
+
+typedef struct {
+    const char* name;
+    uint32_t start;
+    uint32_t stop;
+    bool narrow;
+} sg_ms_band_t;
+
+/* Same seven bands / RX filter bandwidths as Momentum's RF Spectrogram. */
+static const sg_ms_band_t k_ms_bands[] = {
+    {"315 WIDE", 300000000u, 348000000u, false},
+    {"390 WIDE", 378000000u, 418000000u, false},
+    {"433 WIDE", 418000000u, 464000000u, false},
+    {"433 ISM", 433050000u, 434790000u, true},
+    {"UHF WIDE", 779000000u, 928000000u, false},
+    {"868 ISM", 863000000u, 870000000u, true},
+    {"915 ISM", 902000000u, 928000000u, false},
+};
+#define SG_MS_BAND_COUNT ((int)(sizeof(k_ms_bands) / sizeof(k_ms_bands[0])))
+
+static uint8_t s_ms_band_idx = 2; /* 433 WIDE */
+static int8_t s_ms_hist[SG_MS_ROWS][SG_MS_BINS];
+static int8_t s_ms_cur[SG_MS_BINS];
+static int s_ms_head;
+static int s_ms_done;
+static bool s_ms_paused;
+static bool s_ms_have_row;
+static uint32_t s_ms_peak_hz;
+static int8_t s_ms_peak_dbm;
+static uint32_t s_ms_row_peak_hz;
+static int8_t s_ms_row_peak_dbm;
+
+static uint8_t sg_ms_lerp(uint8_t a, uint8_t b, uint8_t amount) {
+    return (uint8_t)(a + (((int16_t)b - a) * amount) / 255);
+}
+
+/* Momentum's RF Spectrogram palette: RSSI -115..-35 dBm colour ramp. */
+static uint16_t sg_ms_palette(int16_t rssi) {
+    static const uint8_t stops[8][4] = {
+        {0, 2, 4, 14},
+        {42, 30, 12, 105},
+        {86, 15, 45, 230},
+        {126, 0, 214, 255},
+        {164, 25, 235, 116},
+        {198, 255, 235, 20},
+        {226, 255, 70, 10},
+        {255, 255, 245, 255},
+    };
+    int16_t n = (int16_t)(((rssi + 115) * 255) / 80);
+    if(n < 0) n = 0;
+    if(n > 255) n = 255;
+    for(size_t i = 1; i < 8; i++) {
+        if(n <= (int16_t)stops[i][0]) {
+            uint8_t span = (uint8_t)(stops[i][0] - stops[i - 1][0]);
+            uint8_t amt = span ? (uint8_t)(((n - stops[i - 1][0]) * 255) / span) : 0;
+            return TRIADA_RGB565(sg_ms_lerp(stops[i - 1][1], stops[i][1], amt),
+                                 sg_ms_lerp(stops[i - 1][2], stops[i][2], amt),
+                                 sg_ms_lerp(stops[i - 1][3], stops[i][3], amt));
+        }
+    }
+    return TRIADA_RGB565(255, 245, 255);
+}
+
+static void sg_ms_clear_hist(void) {
+    for(int r = 0; r < SG_MS_ROWS; r++) {
+        for(int b = 0; b < SG_MS_BINS; b++) s_ms_hist[r][b] = -127;
+    }
+    for(int b = 0; b < SG_MS_BINS; b++) s_ms_cur[b] = -127;
+    s_ms_head = 0;
+    s_ms_done = 0;
+    s_ms_have_row = false;
+    s_ms_row_peak_hz = k_ms_bands[s_ms_band_idx].start;
+    s_ms_row_peak_dbm = -127;
+    s_ms_peak_hz = 0;
+    s_ms_peak_dbm = -127;
+}
+
+static void sg_ms_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    sg_ensure();
+    s_ms_paused = false;
+    sg_ms_clear_hist();
+    if(s_dev_ready) triada_subghz_spec_configure(&s_dev, k_ms_bands[s_ms_band_idx].narrow);
+    ui->dirty = true;
+}
+
+static void sg_ms_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(s_dev_ready) {
+        triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
+        triada_subghz_set_band(&s_dev, s_band);
+    }
+}
+
+static void sg_ms_select_band(int delta) {
+    int idx = ((int)s_ms_band_idx + delta) % SG_MS_BAND_COUNT;
+    if(idx < 0) idx += SG_MS_BAND_COUNT;
+    s_ms_band_idx = (uint8_t)idx;
+    sg_ms_clear_hist();
+    if(s_dev_ready) {
+        triada_subghz_spec_configure(&s_dev, k_ms_bands[s_ms_band_idx].narrow);
+    }
+}
+
+static bool sg_ms_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if(ev != TRIADA_KEY_SHORT) return false;
+    switch(key) {
+    case TRIADA_KEY_LEFT:
+    case TRIADA_KEY_UP:
+        sg_ms_select_band(-1);
+        ui->dirty = true;
+        return true;
+    case TRIADA_KEY_RIGHT:
+    case TRIADA_KEY_DOWN:
+        sg_ms_select_band(+1);
+        ui->dirty = true;
+        return true;
+    case TRIADA_KEY_OK:
+        s_ms_paused = !s_ms_paused;
+        ui->dirty = true;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool sg_ms_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    (void)ui;
+    (void)now_ms;
+    if(!s_dev_ready || s_ms_paused) return false;
+    const sg_ms_band_t* b = &k_ms_bands[s_ms_band_idx];
+    int chunk = 0;
+    while(chunk < SG_MS_CHUNK && s_ms_done < SG_MS_BINS) {
+        int i = s_ms_done;
+        uint32_t f = b->start + (uint32_t)(((uint64_t)(b->stop - b->start) * (uint64_t)i) /
+                                           (SG_MS_BINS - 1));
+        int8_t dbm = -127;
+        uint32_t af = f;
+        if(!triada_subghz_spec_measure(&s_dev, f, &dbm, &af, 2000)) dbm = -127;
+        s_ms_cur[i] = dbm;
+        if(i == 0 || (int)dbm > (int)s_ms_row_peak_dbm) {
+            s_ms_row_peak_dbm = dbm;
+            s_ms_row_peak_hz = af;
+        }
+        s_ms_done++;
+        chunk++;
+    }
+    if(s_ms_done < SG_MS_BINS) return false;
+    memcpy(s_ms_hist[s_ms_head], s_ms_cur, SG_MS_BINS);
+    s_ms_head = (s_ms_head + 1) % SG_MS_ROWS;
+    s_ms_done = 0;
+    s_ms_peak_hz = s_ms_row_peak_hz;
+    s_ms_peak_dbm = s_ms_row_peak_dbm;
+    s_ms_row_peak_dbm = -127;
+    s_ms_row_peak_hz = b->start;
+    s_ms_have_row = true;
+    return true;
+}
+
+static void sg_ms_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    (void)ui;
+    const uint16_t W = (uint16_t)TRIADA_SCREEN_W;
+    const uint16_t dark = TRIADA_RGB565(3, 7, 19);
+    const uint16_t header = TRIADA_RGB565(6, 20, 39);
+    const uint16_t footer = TRIADA_RGB565(5, 14, 29);
+    const uint16_t text = TRIADA_RGB565(224, 240, 255);
+    const uint16_t cyan = TRIADA_RGB565(26, 229, 255);
+    const uint16_t yellow = TRIADA_RGB565(255, 218, 45);
+    const sg_ms_band_t* b = &k_ms_bands[s_ms_band_idx];
+
+    gfx_fill_rect(c, 0, 0, (int)W, 170, dark);
+    gfx_fill_rect(c, 0, 0, (int)W, SG_MS_TOP_Y - 1, header);
+    gfx_fill_rect(c, 0, SG_MS_FOOTER_Y, (int)W, 170 - SG_MS_FOOTER_Y, footer);
+
+    gfx_text(c, 8, 3, "RF SPECTROGRAM", TRIADA_FONT_SMALL, text);
+    {
+        int bw = gfx_text_width(b->name, TRIADA_FONT_SMALL);
+        int px = (int)W - 8 - bw - 12;
+        gfx_fill_round_rect(c, px, 1, bw + 12, 17, 4, cyan);
+        gfx_text(c, px + 6, 2, b->name, TRIADA_FONT_SMALL, dark);
+    }
+    char line[48];
+    if(s_ms_have_row) {
+        snprintf(line, sizeof(line), "PEAK %lu.%03lu MHZ  %d DBM",
+                 (unsigned long)(s_ms_peak_hz / 1000000u),
+                 (unsigned long)((s_ms_peak_hz % 1000000u) / 1000u), (int)s_ms_peak_dbm);
+    } else {
+        snprintf(line, sizeof(line), "WAITING FOR FIRST SWEEP");
+    }
+    gfx_text(c, 8, 21, line, TRIADA_FONT_SMALL, text);
+    if(s_ms_paused) {
+        const char* pt = "PAUSED";
+        gfx_text(c, (int)W - 8 - gfx_text_width(pt, TRIADA_FONT_SMALL), 21, pt, TRIADA_FONT_SMALL,
+                 yellow);
+    }
+
+    for(int row = 0; row < SG_MS_ROWS; row++) {
+        int idx = (s_ms_head - 1 - row + SG_MS_ROWS * 2) % SG_MS_ROWS;
+        const int8_t* bins = s_ms_hist[idx];
+        uint16_t* dst = &c->fb[(size_t)(SG_MS_TOP_Y + row) * (size_t)c->w];
+        for(int x = 0; x < TRIADA_SCREEN_W; x++) {
+            int bin = (x * SG_MS_BINS) / TRIADA_SCREEN_W;
+            if(bin >= SG_MS_BINS) bin = SG_MS_BINS - 1;
+            dst[x] = sg_ms_palette(bins[bin]);
+        }
+    }
+
+    char fs[16], fe[16];
+    snprintf(fs, sizeof(fs), "%lu.%03lu", (unsigned long)(b->start / 1000000u),
+             (unsigned long)((b->start % 1000000u) / 1000u));
+    snprintf(fe, sizeof(fe), "%lu.%03lu", (unsigned long)(b->stop / 1000000u),
+             (unsigned long)((b->stop % 1000000u) / 1000u));
+    gfx_text(c, 4, 150, fs, TRIADA_FONT_SMALL, text);
+    gfx_text(c, (int)W - 4 - gfx_text_width(fe, TRIADA_FONT_SMALL), 150, fe, TRIADA_FONT_SMALL,
+             text);
+    for(int x = 0; x < 80; x++) {
+        int16_t r = (int16_t)(-115 + (80 * x) / 79);
+        gfx_fill_rect(c, (int)(W / 2) - 40 + x, 152, 1, 5, sg_ms_palette(r));
+    }
+}
+
+static const TriadaScreenOps k_sg_ms_ops = {
+    .name = "subghz-spectrogram",
+    .enter = sg_ms_enter,
+    .exit = sg_ms_exit,
+    .input = sg_ms_input,
+    .draw = sg_ms_draw,
+    .tick = sg_ms_tick,
+};
+
+static TriadaScreen k_sg_ms = {
+    .ops = &k_sg_ms_ops,
+    .title = NULL, /* full-screen custom chrome like Momentum's RF Spectrogram */
+    .hints = NULL,
+};
+
+static TriadaScreen* sg_ms_screen(void) {
+    return &k_sg_ms;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1294,70 +1506,112 @@ static TriadaScreen* sg_brute_screen(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Frequency analyzer (peak finder, Flipper/Momentum style)                  */
+/* Frequency analyzer (peak finder, calibrated RSSI sweep)                   */
 /* ------------------------------------------------------------------------- */
 
-static int8_t s_fa_dbm[SG_SPEC_POINTS];
+static int8_t s_fa_tmp[SG_SPEC_POINTS];
+static float s_fa_lvl[SG_SPEC_POINTS];
+static int s_fa_done;
 static uint32_t s_fa_peak_hz;
 static int s_fa_peak_dbm;
-static uint32_t s_fa_last_ms;
+
+static void sg_freq_reset_state(void) {
+    memset(s_fa_tmp, -100, sizeof(s_fa_tmp));
+    memset(s_fa_lvl, 0, sizeof(s_fa_lvl));
+    s_fa_done = 0;
+    s_fa_peak_hz = sg_effective_freq();
+    s_fa_peak_dbm = -100;
+}
 
 static void sg_freq_enter(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     sg_ensure();
-    if(s_dev_ready) {
-        triada_subghz_set_band(&s_dev, s_band);
-        triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
-        s_dev.settle_us = 900;
-    }
-    memset(s_fa_dbm, -100, sizeof(s_fa_dbm));
-    s_fa_peak_hz = sg_effective_freq();
-    s_fa_peak_dbm = -100;
-    s_fa_last_ms = 0;
+    if(s_dev_ready) triada_subghz_spec_configure(&s_dev, false);
+    sg_freq_reset_state();
     ui->dirty = true;
 }
 
-static void sg_freq_do_scan(void) {
+static void sg_freq_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(s_dev_ready) {
+        triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
+        triada_subghz_set_band(&s_dev, s_band);
+    }
+}
+
+static void sg_freq_finish_sweep(void) {
     uint32_t lo = 0, hi = 0;
     sg_spec_window(&lo, &hi);
     uint32_t step = (hi - lo) / (SG_SPEC_POINTS - 1);
     if(step < 1000u) step = 1000u;
-    int8_t tmp[SG_SPEC_POINTS];
-    memset(tmp, -110, sizeof(tmp));
-    size_t n = triada_subghz_spectrum_scan(&s_dev, lo, hi, step, tmp, SG_SPEC_POINTS);
-    if(n == 0) return;
     int best = 0;
     for(int i = 0; i < SG_SPEC_POINTS; i++) {
-        s_fa_dbm[i] = (i < (int)n) ? tmp[i] : -100;
-        if(s_fa_dbm[i] > s_fa_dbm[best]) best = i;
-        else if(s_fa_dbm[i] == s_fa_dbm[best]) best = i; /* newest wins ties */
+        if(s_fa_tmp[i] >= s_fa_tmp[best]) best = i;
     }
-    /* Parabolic interpolation around the peak bin for sub-step resolution. */
     int32_t off_num = 0;
     if(best > 0 && best < SG_SPEC_POINTS - 1) {
-        int a = s_fa_dbm[best - 1], m = s_fa_dbm[best], c = s_fa_dbm[best + 1];
+        int a = s_fa_tmp[best - 1], m = s_fa_tmp[best], c = s_fa_tmp[best + 1];
         int den = a - 2 * m + c;
         if(den != 0) {
-            off_num = (int32_t)(a - c) * 500; /* in thousandths of a step */
-            off_num /= den;
+            off_num = (int32_t)(a - c) * 500 / den;
             if(off_num > 500) off_num = 500;
             if(off_num < -500) off_num = -500;
         }
     }
-    int64_t hz = (int64_t)lo + (int64_t)best * (int64_t)step +
-                 ((int64_t)off_num * (int64_t)step) / 1000;
+    int64_t hz = (int64_t)lo + (int64_t)best * (int64_t)step + ((int64_t)off_num * (int64_t)step) / 1000;
     s_fa_peak_hz = (uint32_t)hz;
-    s_fa_peak_dbm = s_fa_dbm[best];
+    s_fa_peak_dbm = s_fa_tmp[best];
 }
 
 static bool sg_freq_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     (void)scr;
     (void)ui;
+    (void)now_ms;
     if(!s_dev_ready) return false;
-    if(s_fa_last_ms != 0 && (now_ms - s_fa_last_ms) < 140u) return false;
-    s_fa_last_ms = now_ms;
-    sg_freq_do_scan();
+    uint32_t lo = 0, hi = 0;
+    sg_spec_window(&lo, &hi);
+    if(hi <= lo) return false;
+
+    int chunk = 0;
+    while(chunk < SG_SPEC_CHUNK && s_fa_done < SG_SPEC_POINTS) {
+        int i = s_fa_done;
+        uint32_t f = lo + (uint32_t)(((uint64_t)(hi - lo) * (uint64_t)i) / (SG_SPEC_POINTS - 1));
+        int8_t dbm = -100;
+        if(!triada_subghz_spec_measure(&s_dev, f, &dbm, NULL, 2000)) dbm = -100;
+        s_fa_tmp[i] = dbm;
+        float lv = ((float)dbm + 100.0f) / 70.0f;
+        if(lv < 0.0f) lv = 0.0f;
+        if(lv > 1.0f) lv = 1.0f;
+        s_fa_lvl[i] = lv;
+        s_fa_done++;
+        chunk++;
+    }
+    if(s_fa_done < SG_SPEC_POINTS) return false;
+    s_fa_done = 0;
+    sg_freq_finish_sweep();
     return true;
+}
+
+static bool sg_freq_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if(!s_dev_ready) return false;
+    if(ev != TRIADA_KEY_SHORT) return false;
+    if(key == TRIADA_KEY_LEFT) {
+        s_band = sg_band_cycle(-1);
+        s_custom_freq_hz = 0;
+        sg_freq_reset_state();
+        ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_RIGHT) {
+        s_band = sg_band_cycle(+1);
+        s_custom_freq_hz = 0;
+        sg_freq_reset_state();
+        ui->dirty = true;
+        return true;
+    }
+    return false;
 }
 
 static void sg_freq_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
@@ -1371,7 +1625,6 @@ static void sg_freq_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         return;
     }
 
-    /* big frequency readout */
     char ftxt[32];
     snprintf(ftxt, sizeof(ftxt), "%.3f MHz", (double)s_fa_peak_hz / 1000000.0);
     int fw = gfx_text_width(ftxt, th->font_title);
@@ -1383,7 +1636,6 @@ static void sg_freq_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     int pw = gfx_text_width(ptxt, th->font_text);
     gfx_text(c, (TRIADA_SCREEN_W - pw) / 2, r.y + 50, ptxt, th->font_text, th->text);
 
-    /* signal strength bar (-100..-30 dBm) */
     int lvl = (s_fa_peak_dbm + 100) * 100 / 70;
     if(lvl < 0) lvl = 0;
     if(lvl > 100) lvl = 100;
@@ -1403,31 +1655,10 @@ static void sg_freq_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     gfx_text(c, (TRIADA_SCREEN_W - hw) / 2, r.y + 118, hint, th->font_text, th->dim);
 }
 
-static bool sg_freq_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
-    (void)scr;
-    if(!s_dev_ready) return false;
-    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
-        s_band = sg_band_cycle(-1);
-        s_custom_freq_hz = 0;
-        triada_subghz_set_band(&s_dev, s_band);
-        s_fa_last_ms = 0;
-        ui->dirty = true;
-        return true;
-    }
-    if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
-        s_band = sg_band_cycle(+1);
-        s_custom_freq_hz = 0;
-        triada_subghz_set_band(&s_dev, s_band);
-        s_fa_last_ms = 0;
-        ui->dirty = true;
-        return true;
-    }
-    return false;
-}
-
 static const TriadaScreenOps k_sg_freq_ops = {
     .name = "subghz-freq",
     .enter = sg_freq_enter,
+    .exit = sg_freq_exit,
     .input = sg_freq_input,
     .draw = sg_freq_draw,
     .tick = sg_freq_tick,

@@ -232,6 +232,25 @@ size_t triada_subghz_spectrum_scan(triada_subghz_t* dev, uint32_t start_hz,
                                    int8_t* out_dbm, size_t max_points);
 
 /* ------------------------------------------------------------------ */
+/* Momentum-style calibrated RSSI measurement (spectrum/spectrogram)    */
+/* ------------------------------------------------------------------ */
+
+/* Configure the CC1101 for spectrum sweeping: base OOK650 preset plus the
+ * dedicated spectrogram register set (IOCFG0=0x2F, MDMCFG3=0x7F,
+ * AGCCTRL2=0x07, AGCCTRL1=0x08, AGCCTRL0=0x30) and the requested RX filter
+ * bandwidth: false = 650 kHz (wide), true = 58 kHz (narrow). Leaves the chip
+ * in IDLE; call again whenever the bandwidth changes. */
+bool triada_subghz_spec_configure(triada_subghz_t* dev, bool narrow_bw);
+
+/* Measure RSSI at one frequency (us): SIDLE -> write FREQ -> SCAL -> wait
+ * MARCSTATE=IDLE -> SRX -> delay settle_us (0 -> 2000 us) -> read RSSI status
+ * register. Fills out_dbm (datasheet conversion) and optionally actual_hz
+ * (the frequency really programmed after register rounding).
+ * Returns false on SPI failure / invalid frequency / calibration timeout. */
+bool triada_subghz_spec_measure(triada_subghz_t* dev, uint32_t freq_hz, int8_t* out_dbm,
+                                uint32_t* actual_hz, uint32_t settle_us);
+
+/* ------------------------------------------------------------------ */
 /* Raw OOK record (async RX on GDO0) and replay (async TX on GDO0)      */
 /* ------------------------------------------------------------------ */
 

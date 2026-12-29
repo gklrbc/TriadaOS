@@ -17,6 +17,7 @@
 #include "triada_wifi.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -257,6 +258,8 @@ bool triada_wifi_init(void) {
     }
     /* Request the PHY maximum; the driver clamps to the configured ceiling. */
     esp_wifi_set_max_tx_power(84);
+    /* Modem sleep adds latency/drops on UDP (NTP, DNS); keep the radio awake. */
+    esp_wifi_set_ps(WIFI_PS_NONE);
 
     s_started = true;
     ESP_LOGI(TAG, "wifi started (sta mode, no auto-connect)");
@@ -423,9 +426,10 @@ static bool system_time_is_sane(void) {
     return time(NULL) > (time_t)1577836800;
 }
 
-/* One NTPv3 client exchange over a lwIP UDP socket. Numeric hosts bypass DNS
- * (ipaddr_aton); hostnames are resolved with getaddrinfo. The system time is
- * NOT modified here. */
+/* One NTPv3 client exchange over a non-blocking lwIP UDP socket (same wire
+ * format as Bruce's NTPClient: 48-byte request on port 123). Numeric hosts
+ * bypass DNS (ipaddr_aton); hostnames are resolved with getaddrinfo. The
+ * system time is NOT modified here. */
 static bool ntp_query(const char* host, uint32_t timeout_ms, struct timeval* out) {
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
@@ -453,36 +457,50 @@ static bool ntp_query(const char* host, uint32_t timeout_ms, struct timeval* out
         ESP_LOGW(TAG, "SNTP: socket() failed (%d)", errno);
         return false;
     }
-    struct timeval tv;
-    tv.tv_sec = (time_t)(timeout_ms / 1000u);
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int fl = fcntl(sock, F_GETFL, 0);
+    if (fl >= 0) fcntl(sock, F_SETFL, fl | O_NONBLOCK);
 
     uint8_t pkt[48];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x1B; /* LI=0, VN=3, Mode=3 (client) */
     bool ok = false;
-    if (sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&dst, sizeof(dst)) ==
-        (int)sizeof(pkt)) {
-        uint8_t rx[48];
+    int sent = sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&dst, sizeof(dst));
+    if (sent != (int)sizeof(pkt)) {
+        ESP_LOGW(TAG, "SNTP: sendto %s failed (%d, errno=%d)", host, sent, errno);
+        close(sock);
+        return false;
+    }
+
+    uint32_t waited = 0;
+    uint8_t rx[48];
+    while (waited < timeout_ms) {
         int n = recvfrom(sock, rx, sizeof(rx), 0, NULL, NULL);
-        if (n >= 48 && (rx[0] & 0x07) == 4 && rx[1] != 0) {
-            uint32_t secs = ((uint32_t)rx[40] << 24) | ((uint32_t)rx[41] << 16) |
-                            ((uint32_t)rx[42] << 8) | (uint32_t)rx[43];
-            uint32_t frac = ((uint32_t)rx[44] << 24) | ((uint32_t)rx[45] << 16) |
-                            ((uint32_t)rx[46] << 8) | (uint32_t)rx[47];
-            if (secs > 2208988800UL + 1577836800UL) { /* after 2020-01-01 */
-                out->tv_sec = (time_t)(secs - 2208988800UL);
-                out->tv_usec = (suseconds_t)(((uint64_t)frac * 1000000ULL) >> 32);
-                ok = true;
+        if (n >= 48) {
+            ESP_LOGI(TAG, "SNTP: reply from %s (%d bytes, li/vn/mode=0x%02X stratum=%u)",
+                     host, n, (unsigned)rx[0], (unsigned)rx[1]);
+            if ((rx[0] & 0x07) == 4 && rx[1] != 0) {
+                uint32_t secs = ((uint32_t)rx[40] << 24) | ((uint32_t)rx[41] << 16) |
+                                ((uint32_t)rx[42] << 8) | (uint32_t)rx[43];
+                uint32_t frac = ((uint32_t)rx[44] << 24) | ((uint32_t)rx[45] << 16) |
+                                ((uint32_t)rx[46] << 8) | (uint32_t)rx[47];
+                if (secs > 2208988800UL + 1577836800UL) { /* after 2020-01-01 */
+                    out->tv_sec = (time_t)(secs - 2208988800UL);
+                    out->tv_usec = (suseconds_t)(((uint64_t)frac * 1000000ULL) >> 32);
+                    ok = true;
+                    break;
+                }
+                ESP_LOGW(TAG, "SNTP: %s timestamp out of range", host);
+                break;
             }
-        } else if (n < 0) {
-            ESP_LOGW(TAG, "SNTP: %s no reply (%d)", host, errno);
-        } else {
-            ESP_LOGW(TAG, "SNTP: %s bad reply (n=%d)", host, n);
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            ESP_LOGW(TAG, "SNTP: recvfrom %s failed (errno=%d)", host, errno);
+            break;
         }
-    } else {
-        ESP_LOGW(TAG, "SNTP: sendto %s failed (%d)", host, errno);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        waited += 20;
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "SNTP: %s no valid reply within %lu ms", host, (unsigned long)timeout_ms);
     }
     close(sock);
     return ok;
@@ -496,17 +514,17 @@ bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
         timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
     }
 
-    /* Numeric servers first (work without DNS), then the hostname. Each gets
-     * an equal slice of the overall budget. */
+    /* Same order as Bruce's NTPClient: pool.ntp.org via DNS first, then
+     * numeric fallbacks that work even when DNS is broken. */
     static const char* const k_servers[] = {
+        TRIADA_WIFI_SNTP_SERVER,
         "162.159.200.1", /* time.cloudflare.com */
         "216.239.35.0",  /* time.google.com */
         "129.6.15.28",   /* time-a-g.nist.gov */
-        TRIADA_WIFI_SNTP_SERVER,
     };
     uint32_t per = timeout_ms / (uint32_t)(sizeof(k_servers) / sizeof(k_servers[0]));
-    if (per < 1500u) per = 1500u;
-    if (per > 4000u) per = 4000u;
+    if (per < 1200u) per = 1200u;
+    if (per > 3000u) per = 3000u;
 
     for (size_t i = 0; i < sizeof(k_servers) / sizeof(k_servers[0]); i++) {
         struct timeval tv;

@@ -138,6 +138,8 @@ static void wifi_sntp_run(TriadaUi* ui) {
         }
         return;
     }
+    /* Give DHCP/DNS a moment to settle (Bruce waits before NTP as well). */
+    triada_board_delay_us(NULL, 300000);
     bool ok = triada_wifi_sntp_sync(10000);
     triada_wifi_disconnect();
     if(ok) {

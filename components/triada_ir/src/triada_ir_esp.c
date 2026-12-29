@@ -151,6 +151,12 @@ bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrie
         .resolution_hz = IR_RMT_RESOLUTION_HZ,
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
         .trans_queue_depth = 4,
+        /* The Triada IR LED driver is active-low: GPIO LOW lights the LED.
+         * Inverting the RMT output keeps the LED off while idle (level 0 ->
+         * pin HIGH) and pulses it during marks. */
+        .flags = {
+            .invert_out = true,
+        },
     };
     esp_err_t err = rmt_new_tx_channel(&chan_cfg, &chan);
     if (err == ESP_OK) {
@@ -184,6 +190,16 @@ bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrie
         if (enc) rmt_del_encoder(enc);
         rmt_del_channel(chan);
     }
+    /* Park GPIO17 HIGH so the active-low IR LED driver stays off while idle. */
+    gpio_config_t park = {
+        .pin_bit_mask = 1ULL << TRIADA_IR_TX_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&park);
+    gpio_set_level((gpio_num_t)TRIADA_IR_TX_GPIO, 1);
     heap_caps_free(syms);
     return err == ESP_OK;
 }
@@ -416,6 +432,9 @@ bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) {
         .resolution_hz = IR_RMT_RESOLUTION_HZ,
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
         .trans_queue_depth = 4,
+        .flags = {
+            .invert_out = true, /* active-low IR LED driver: low = light on */
+        },
     };
     if (rmt_new_tx_channel(&cfg, &s_jam_chan) != ESP_OK) {
         ESP_LOGE(TAG, "jammer channel creation failed");
@@ -505,6 +524,15 @@ void triada_ir_jammer_stop(void) {
         s_jam_enc = NULL;
     }
     s_jam_chan = NULL;
-    gpio_reset_pin((gpio_num_t)TRIADA_IR_TX_GPIO);
+    /* Park GPIO17 HIGH: active-low IR LED driver off while idle. */
+    gpio_config_t park = {
+        .pin_bit_mask = 1ULL << TRIADA_IR_TX_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&park);
+    gpio_set_level((gpio_num_t)TRIADA_IR_TX_GPIO, 1);
     ESP_LOGI(TAG, "IR jammer stopped");
 }

@@ -709,3 +709,15 @@ bool triada_board_cc1101_spi_txrx(void* ctx, const uint8_t* tx, uint8_t* rx, siz
     (void)ctx; (void)tx; if(rx && len) memset(rx, 0, len); return true;
 }
 void triada_board_delay_us(void* ctx, uint32_t us) { (void)ctx; (void)us; }
+bool triada_subghz_spec_configure(triada_subghz_t* dev, bool narrow_bw) { (void)dev; (void)narrow_bw; return true; }
+bool triada_subghz_spec_measure(triada_subghz_t* dev, uint32_t freq_hz, int8_t* out_dbm, uint32_t* actual_hz, uint32_t settle_us) {
+    (void)dev; (void)settle_us;
+    s_call_ctr++;
+    if(actual_hz) *actual_hz = freq_hz;
+    if(out_dbm) {
+        int base = -98 + (int)(((freq_hz / 1000u) + s_call_ctr) % 11u);
+        if(((freq_hz / 1000u) % 64u) > 28u && ((freq_hz / 1000u) % 64u) < 36u) base = -52 + (int)((s_call_ctr % 5u));
+        *out_dbm = (int8_t)base;
+    }
+    return true;
+}

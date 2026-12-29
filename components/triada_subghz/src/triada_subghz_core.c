@@ -574,6 +574,68 @@ size_t triada_subghz_spectrum_scan(triada_subghz_t* dev, uint32_t start_hz, uint
 }
 
 /* ------------------------------------------------------------------ */
+/* Momentum-style calibrated RSSI measurement (spectrum/spectrogram)    */
+/* ------------------------------------------------------------------ */
+
+bool triada_subghz_spec_configure(triada_subghz_t* dev, bool narrow_bw) {
+    if (!sg_valid(dev)) {
+        return false;
+    }
+    /* Base OOK650 register set, then the spectrogram overrides (same values
+     * as Momentum's subghz_spectrogram_worker). */
+    if (!triada_subghz_set_preset(dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC)) {
+        return false;
+    }
+    if (!sg_lock(dev)) {
+        return false;
+    }
+    bool ok = sg_strobe(dev, CC_SIDLE);
+    ok = sg_strobe(dev, CC_SFRX) && ok;
+    ok = sg_strobe(dev, CC_SFTX) && ok;
+    ok = sg_write_reg(dev, 0x02u /* IOCFG0 */, 0x2Fu /* CC1101IocfgHW */) && ok;
+    ok = sg_write_reg(dev, CC_MDMCFG3, 0x7Fu) && ok;
+    ok = sg_write_reg(dev, CC_AGCCTRL2, 0x07u) && ok;
+    ok = sg_write_reg(dev, CC_AGCCTRL1, 0x08u) && ok;
+    ok = sg_write_reg(dev, CC_AGCCTRL0, 0x30u) && ok;
+    ok = sg_write_reg(dev, CC_MDMCFG4, narrow_bw ? 0xF7u : 0x17u) && ok;
+    sg_unlock(dev);
+    return ok;
+}
+
+bool triada_subghz_spec_measure(triada_subghz_t* dev, uint32_t freq_hz, int8_t* out_dbm,
+                                uint32_t* actual_hz, uint32_t settle_us) {
+    if (!sg_valid(dev) || out_dbm == NULL || freq_hz < SG_FREQ_MIN_HZ || freq_hz > SG_FREQ_MAX_HZ) {
+        return false;
+    }
+    if (!sg_lock(dev)) {
+        return false;
+    }
+    bool ok = sg_strobe(dev, CC_SIDLE);
+    ok = sg_write_freq_locked(dev, freq_hz) && ok;
+    ok = sg_strobe(dev, CC_SCAL) && ok; /* calibrate synthesizer for the new frequency */
+    if (ok) {
+        ok = sg_wait_marc(dev, CC_MARC_IDLE, 10000u, 2u);
+    }
+    if (ok) {
+        ok = sg_strobe(dev, CC_SRX) && ok;
+    }
+    sg_unlock(dev);
+    if (!ok) {
+        return false;
+    }
+    sg_delay(dev, (settle_us != 0u) ? settle_us : 2000u);
+    uint8_t raw = 0;
+    if (!sg_read_status(dev, CC_RSSI, &raw)) {
+        return false;
+    }
+    *out_dbm = triada_subghz_rssi_raw_to_dbm(raw);
+    if (actual_hz != NULL) {
+        *actual_hz = triada_subghz_reg_to_freq(triada_subghz_freq_to_reg(freq_hz));
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* Record: capture ring (producer may run in ISR context)               */
 /* ------------------------------------------------------------------ */
 
