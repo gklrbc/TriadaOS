@@ -406,7 +406,7 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
             sync_finish(ui);
             return true;
         }
-        sync_log("NTP %s %.12s", host, triada_wifi_last_net_error());
+        sync_log("NTP %s %.18s", host, triada_wifi_last_net_error());
         s_sync.step++;
         return true;
     }
@@ -427,7 +427,7 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
             sync_finish(ui);
             return true;
         }
-        sync_log("HTTP %s %.12s", host, triada_wifi_last_net_error());
+        sync_log("HTTP %s %.18s", host, triada_wifi_last_net_error());
         s_sync.step++;
         if(s_sync.step >= SYNC_STEP_DONE) {
             s_sync.ok = false;

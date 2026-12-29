@@ -14,16 +14,21 @@ press Reset while holding UP.
   toasts, on-screen keyboard, smooth transitions.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
-- **Sub-GHz (CC1101)**: full-screen **RF Spectrogram** ported from Momentum (128 bins,
-  7 bands: 315/390/433 WIDE, 433 ISM, UHF WIDE, 868 ISM, 915 ISM; per-bin synthesizer
-  calibration, Momentum heat palette, pause, peak MHz/dBm), RSSI spectrum (64 points),
-  calibrated **Frequency Analyzer** (peak frequency + dBm), live **Receiver** in Momentum style:
-  frequency / modulation / RSSI strip and decoded signal history (Princeton, CAME 12/24,
-  Nice FLO, GateTX, Linear, generic PWM), signal info with **Replay / Save .sub / Delete**,
-  receiver config with 8 frequency presets + custom MHz, AM650/AM270 and replay repeats,
-  **Read weather station** (Oregon v1/v2/v3, LaCrosse, Acurite, Bresser, Ambient Weather and
-  more - see `components/triada_subghz/include/triada_weather.h`), on-device protocol analyzer,
-  PWM brute force, `.sub` browser/replay + analyze from file (290-930 MHz).
+- **Sub-GHz (CC1101)** - Momentum mechanics ported to the 320x170 UI:
+  - **Read**: live receiver (frequency / modulation / RSSI strip, history of decoded signals:
+    Princeton, CAME 12/24, Nice FLO, GateTX, Linear, generic PWM, optional **Bin RAW**),
+    signal info card with **Send / Save .sub / Delete**, **Config**: Frequency (8 presets +
+    custom MHz), Modulation (AM650/AM270), **Hopping** (OFF or stay threshold -90..-40 dBm over
+    Momentum's hopper list), **Bin RAW** (OFF by default; Momentum's validator + adaptive RSSI
+    gate), Reset to default.
+  - **Read RAW**: RSSI trace graph with threshold line and `N spl.` counter, SEL = REC / Stop,
+    then **Erase / Send / Save** (hold SEL = continuous repeat, Save = `RAW_NN.sub`, exit guard
+    for unsaved captures), config with Frequency / Modulation / RSSI Threshold.
+  - **Read weather station** (Oregon v1/v2/v3, LaCrosse, Acurite, Bresser, Ambient Weather and
+    more - `components/triada_subghz/include/triada_weather.h`), **Bruteforce**, **Saved**
+    (`.sub` browser/replay + analyze), **Analyzer**, **Frequency Analyzer**, **RF Spectrogram**
+    (full Momentum port: 128 bins, 7 bands, per-bin SCAL calibration, heat palette),
+    **RF Spectrum** (calibrated RSSI bars), **Chip status**; 290-930 MHz.
 - **2.4 GHz (nRF24)**: 125-channel RPD spectrum, BLE advertising spam, jammer
   (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH; PA level,
   data rate, dwell, random hop, burst, live hops/s), **ESB raw sniffer** (packet list + hex dump),

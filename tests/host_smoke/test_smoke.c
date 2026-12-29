@@ -368,50 +368,30 @@ static void tour_ir(void) {
 
 static void tour_subghz(void) {
     open_app(0);
-    /* Spectrum (bars) */
+    /* Read (receiver): stub analyzer yields CAME, RSSI stub gives a live level */
     k_ok();
-    advance(500);
-    k_left();
-    k_right();
-    advance(200);
-    k_back();
-    advance(260);
-    /* RF Spectrogram */
-    k_down();
-    k_ok();
-    advance(500);
-    k_right();
-    k_left();
-    k_ok(); /* pause */
-    advance(200);
-    k_ok(); /* resume */
-    advance(500);
-    k_back();
-    advance(260);
-    /* Receiver (Read / replay): stub emits a CAME burst, quiet timeout adds it */
-    k_down();
-    k_ok();
-    advance(1000);
+    advance(1100);
     k_down();
     k_up();
-    k_ok(); /* open signal info */
+    k_ok(); /* signal info */
     advance(300);
     k_down(); /* Save .sub */
-    k_ok(); /* keyboard */
+    k_ok();
     advance(300);
     k_ok();
-    k_oklong(); /* save */
+    k_oklong(); /* save -> toast */
     advance(300);
-    k_up(); /* Replay */
-    k_ok(); /* replay */
+    k_up(); /* Send */
+    k_ok();
     advance(200);
     k_down();
     k_down(); /* Delete */
     k_ok(); /* delete -> back to receiver */
     advance(300);
-    k_left(); /* Config (SEL+UP chord) */
+    /* Config (hold SEL): frequency picker, modulation, hopping, Bin RAW, reset */
+    k_oklong();
     advance(300);
-    k_right(); /* quick frequency cycle on row 0 */
+    k_right(); /* quick frequency cycle (row 0) */
     k_ok(); /* frequency picker */
     advance(300);
     k_down();
@@ -420,32 +400,84 @@ static void tour_subghz(void) {
     k_down();
     k_ok(); /* modulation toggle */
     k_down();
-    k_ok(); /* repeats cycle */
+    k_right(); /* hopping threshold */
+    k_down();
+    k_ok(); /* Bin RAW ON */
+    k_down();
+    k_ok(); /* Reset to default */
     k_back(); /* config -> receiver resumes */
-    advance(1000);
-    k_right(); /* quick modulation toggle */
-    advance(500);
+    advance(1200);
+    k_left(); /* config again (LEFT chord) */
+    advance(300);
+    k_down();
+    k_down();
+    k_down();
+    k_ok(); /* Bin RAW ON again */
     k_back();
+    advance(1400);
+    k_right(); /* quick modulation toggle */
+    advance(400);
+    k_back(); /* receiver -> subghz menu */
+    advance(300);
+    /* Read RAW */
+    k_down();
+    k_ok();
+    advance(300);
+    k_oklong(); /* Read RAW config: freq, modulation, RSSI threshold */
+    advance(300);
+    k_right();
+    k_down();
+    k_ok();
+    k_down();
+    k_right();
+    k_left();
+    k_back();
+    advance(300);
+    k_ok(); /* REC */
+    advance(700);
+    k_ok(); /* Stop -> IDLE */
+    advance(200);
+    k_ok(); /* Send once */
+    advance(200);
+    k_oklong(); /* repeat send */
     advance(260);
+    k_ok(); /* stop repeating */
+    advance(120);
+    k_right();
+    k_ok(); /* Save -> keyboard */
+    advance(300);
+    k_ok();
+    k_oklong();
+    advance(300);
+    k_left();
+    k_left();
+    k_ok(); /* Erase -> START */
+    advance(300);
+    k_ok(); /* REC again */
+    advance(700);
+    k_back(); /* Stop -> IDLE */
+    advance(200);
+    k_back(); /* NEEDSAVE */
+    advance(200);
+    k_ok(); /* Save -> keyboard */
+    advance(300);
+    k_oklong(); /* saved -> IDLE */
+    advance(300);
+    k_back(); /* back to subghz menu */
+    advance(300);
     /* Read weather station */
     k_down();
     k_ok();
     advance(1400);
     k_down();
     k_up();
-    k_left(); /* next weather frequency */
-    advance(1400);
+    k_left();
+    advance(1300);
     k_right();
-    advance(1400);
+    advance(1300);
     k_back();
-    advance(260);
-    /* Analyzer */
-    k_down();
-    k_ok();
     advance(300);
-    k_back();
-    advance(260);
-    /* Brute force */
+    /* Bruteforce */
     k_down();
     k_ok();
     advance(300);
@@ -455,16 +487,8 @@ static void tour_subghz(void) {
     k_ok(); /* stop */
     advance(150);
     k_back();
-    advance(260);
-    /* Frequency analyzer */
-    k_down();
-    k_ok();
-    advance(500);
-    k_left();
-    k_right();
-    k_back();
-    advance(260);
-    /* .sub files */
+    advance(300);
+    /* Saved (.sub files) */
     k_down();
     k_ok();
     advance(300);
@@ -475,15 +499,49 @@ static void tour_subghz(void) {
     k_oklong(); /* analyze */
     advance(300);
     k_back();
-    advance(260);
+    advance(300);
     k_back();
-    advance(260);
-    /* chip status */
+    advance(300);
+    /* Analyzer */
+    k_down();
+    k_ok();
+    advance(300);
+    k_back();
+    advance(300);
+    /* Frequency analyzer */
+    k_down();
+    k_ok();
+    advance(500);
+    k_left();
+    k_right();
+    k_back();
+    advance(300);
+    /* RF Spectrogram */
+    k_down();
+    k_ok();
+    advance(500);
+    k_right();
+    k_left();
+    k_ok(); /* pause */
+    advance(150);
+    k_ok(); /* resume */
+    advance(400);
+    k_back();
+    advance(300);
+    /* RF Spectrum (bars) */
+    k_down();
+    k_ok();
+    advance(500);
+    k_left();
+    k_right();
+    k_back();
+    advance(300);
+    /* Chip status */
     k_down();
     k_ok();
     advance(200);
     k_back();
-    advance(260);
+    advance(300);
     back_to_desktop();
 }
 

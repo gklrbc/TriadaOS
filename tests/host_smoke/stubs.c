@@ -229,12 +229,6 @@ int8_t triada_subghz_rssi_raw_to_dbm(uint8_t raw) {
     return 0;
 }
 
-bool triada_subghz_read_rssi(triada_subghz_t*dev, int8_t*out_dbm) {
-    (void)dev;
-    (void)out_dbm;
-    return 0;
-}
-
 void triada_subghz_rec_reset(triada_subghz_t*dev) {
     (void)dev;
     (void)0;
@@ -786,6 +780,12 @@ size_t triada_weather_decode(const uint16_t* durations_us, size_t count, uint8_t
     r.has_btn = true; r.btn = 0;
     cb(&r, ctx);
     return 1;
+}
+bool triada_subghz_read_rssi(triada_subghz_t* dev, int8_t* out_dbm) {
+    (void)dev;
+    s_call_ctr++;
+    if(out_dbm) *out_dbm = (int8_t)((s_call_ctr % 5u) == 0u ? -55 : -95);
+    return true;
 }
 bool triada_subghz_spec_configure(triada_subghz_t* dev, bool narrow_bw) { (void)dev; (void)narrow_bw; return true; }
 bool triada_subghz_spec_measure(triada_subghz_t* dev, uint32_t freq_hz, int8_t* out_dbm, uint32_t* actual_hz, uint32_t settle_us) {

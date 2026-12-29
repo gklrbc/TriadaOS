@@ -202,3 +202,31 @@
   `send err N`, `recv err N`, `connect err N`, `no Date header`, `wifi not connected`); после
   подключения — шаг стабилизации 800 мс с проверкой, что связь не отвалилась после DHCP
   (`WiFi dropped (r=...)`); на экране показываются последние 9 строк лога.
+
+### Пятый раунд (29.12): полная механика Sub-GHz из Momentum
+- Меню Sub-GHz перестроено под Momentum: **Read, Read RAW, Read weather station, Bruteforce,
+  Saved, Analyzer, Frequency analyzer, RF Spectrogram, RF Spectrum, Chip status**.
+- **Read (приёмник)**: живой список + карточка сигнала (**Send / Save .sub / Delete**).
+  **Config** (hold SEL / LEFT): Frequency (8 пресетов + Custom MHz), Modulation (AM650/AM270),
+  **Hopping** (OFF или порог удержания -90..-40 dBm; список частот Momentum: 315, 390, 430.5,
+  433.92, 434.42, 868.35 МГц — пока RSSI выше порога, частота удерживается ~1 с, иначе переход
+  на следующую), **Bin RAW** (по умолчанию **OFF**, как в Momentum), Reset to default.
+  Порядок разбора захвата: анализатор протоколов (обе полярности) → проверка «погодный кадр» →
+  Bin RAW. Bin RAW использует портированный валидатор Momentum `triada_binraw`
+  (`check_remote_controller`: классы длительностей, TE, gap/recurring/rolling) + адаптивный
+  порог RSSI (шум −85 дБм + 7 дБ, подстройка 0.2) и app-фильтр (≥128 сэмплов, ≥8 бит, только
+  gap-кадры) — шум и «мусорные» посылки в список не попадают.
+- **Read RAW**: отдельный экран в стиле Momentum — график RSSI (100 точек, порог пунктиром,
+  «N spl.»), SEL = REC/Stop, после остановки кнопки **Erase / Send / Save**, hold SEL —
+  непрерывная отправка (любая кнопка стоп), выход с несохранёнными данными — экран
+  **Discard / Save**, сохранение в `RAW_NN.sub`; конфиг: Frequency / Modulation / RSSI Threshold
+  (`-----` = без порога, −85…−40 дБм). Модель записи — `triada_rawrec` (субагент на
+  zai-coding-plan/glm-5.3-flash): кольцо RSSI, сэмплы, порог, 146 проверок.
+- **WiFi Sync time**: причина отказа показывается полностью (до 18 символов, напр.
+  `connect err 113`). Диагностика с железа: 3 числовых NTP — timeout, pool.ntp.org —
+  resolve failed, 1.1.1.1/1.0.0.1 — connection err → на сети `kv14` нет выхода в интернет/DNS
+  (DHCP и ассоциация работают); прошивка тут ни при чём.
+- Тесты: `triada_binraw` 32, `triada_rawrec` 146, `triada_weather` 625, `triada_subghz` 928,
+  `triada_wifi` 189, `triada_ir`, `triada_nrf24` 557+689, `triada_ble` 146, `host_smoke`
+  (ASan, тур subghz 125 шагов + 60 000 случайных шагов) — PASS. Прошивка: `triadaos.bin`
+  0x12d640 (~1.24 МБ).
