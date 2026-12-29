@@ -9,6 +9,7 @@
 #include "triada_ble.h"
 #include "triada_nrf24.h"
 #include "triada_subghz.h"
+#include "triada_weather.h"
 #include "triada_ir.h"
 #include "triada_board.h"
 
@@ -53,6 +54,25 @@ bool triada_wifi_init(void) {
 
 void triada_wifi_deinit(void) {
     (void)0;
+}
+
+void triada_wifi_ntp_build_request(uint8_t pkt[48]) {
+    (void)pkt;
+    (void)0;
+}
+
+bool triada_wifi_ntp_parse_reply(const uint8_t pkt[48], size_t len, int64_t*out_epoch, uint32_t*out_us) {
+    (void)pkt;
+    (void)len;
+    (void)out_epoch;
+    (void)out_us;
+    return 0;
+}
+
+bool triada_wifi_http_date_parse(const char*value, int64_t*out_epoch) {
+    (void)value;
+    (void)out_epoch;
+    return 0;
 }
 
 int triada_wifi_deauth(const uint8_t bssid[TRIADA_WIFI_MAC_LEN], const uint8_t*clients, size_t count, uint32_t burst_ms) {
@@ -267,6 +287,15 @@ void triada_subghz_esp_detach(void) {
     (void)0;
 }
 
+size_t triada_weather_protocol_count(void) {
+    return 0;
+}
+
+const char* triada_weather_protocol_name(size_t index) {
+    (void)index;
+    return NULL;
+}
+
 void triada_ir_signal_init(triada_ir_signal_t*sig) {
     (void)sig;
     (void)0;
@@ -310,6 +339,10 @@ bool triada_ir_tx_send(const uint16_t*timings_us, size_t count, uint32_t carrier
     (void)carrier_hz;
     (void)duty;
     return 0;
+}
+
+void triada_ir_hw_init(void) {
+    (void)0;
 }
 
 bool triada_board_init(void) {
@@ -401,6 +434,7 @@ void triada_board_sleep_now(void) {
 
 /* ---- Behaviour overrides: plausible fake data so every screen path runs ---- */
 static uint32_t s_call_ctr;
+static uint32_t s_sg_poll_ctr;
 static const char* st_name_pick(const char* const* names, int n, int i) { return names[i % n]; }
 
 bool triada_wifi_parse_creds(const char* text, char* ssid, size_t ssid_cap, char* pass, size_t pass_cap) {
@@ -416,6 +450,24 @@ void triada_wifi_disconnect(void) {}
 bool triada_wifi_is_connected(void) { return true; }
 uint8_t triada_wifi_last_disconnect_reason(void) { return 0; }
 bool triada_wifi_sntp_sync(uint32_t timeout_ms) { (void)timeout_ms; return true; }
+bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_epoch, uint32_t* out_us) {
+    (void)host; (void)timeout_ms;
+    s_call_ctr++;
+    if(out_epoch) *out_epoch = 1798525348LL + (int64_t)(s_call_ctr % 100);
+    if(out_us) *out_us = 250000u;
+    return true;
+}
+bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeout_ms, int64_t* out_epoch) {
+    (void)host; (void)port; (void)timeout_ms;
+    s_call_ctr++;
+    if(out_epoch) *out_epoch = 1798525348LL + (int64_t)(s_call_ctr % 100);
+    return true;
+}
+bool triada_wifi_set_epoch(int64_t epoch, uint32_t usec) { (void)epoch; (void)usec; return epoch > 1577836800LL; }
+bool triada_wifi_describe_link(char* out, size_t cap) {
+    if(out && cap) snprintf(out, cap, "ip=192.168.1.50 gw=192.168.1.1 dns=192.168.1.1");
+    return true;
+}
 int triada_wifi_scan_ex(triada_wifi_ap_ext_t* out, size_t max) {
     if(!out || max == 0) return -1;
     static const char* const names[3] = {"home_net", "cafe-wifi", "neighbour"};
@@ -578,13 +630,15 @@ size_t triada_subghz_spectrum_scan(triada_subghz_t* dev, uint32_t start_hz, uint
     (void)start_hz;
     return max_points;
 }
-bool triada_subghz_record_start(triada_subghz_t* dev, uint32_t freq_hz) { (void)dev; (void)freq_hz; s_call_ctr = 0; return true; }
+bool triada_subghz_record_start(triada_subghz_t* dev, uint32_t freq_hz) { (void)dev; (void)freq_hz; s_call_ctr = 0; s_sg_poll_ctr = 0; return true; }
 size_t triada_subghz_record_poll(triada_subghz_t* dev, uint16_t* out, size_t max, bool* overflow) {
     (void)dev;
     if(overflow) *overflow = false;
     if(!out || max == 0) return 0;
-    s_call_ctr++;
-    if((s_call_ctr % 3) != 0) return 0;
+    s_sg_poll_ctr++;
+    /* One 8-timing burst every 50 polls (~500 ms at the 10 ms poll cadence):
+     * the quiet-gap timeout (420 ms) then finalizes each burst as a signal. */
+    if((s_sg_poll_ctr % 50u) != 1u) return 0;
     size_t n = max < 8 ? max : 8;
     static const uint16_t pat[8] = {9000, 400, 1200, 400, 400, 1200, 400, 1200};
     for(size_t i = 0; i < n; i++) out[i] = pat[i];
@@ -709,6 +763,25 @@ bool triada_board_cc1101_spi_txrx(void* ctx, const uint8_t* tx, uint8_t* rx, siz
     (void)ctx; (void)tx; if(rx && len) memset(rx, 0, len); return true;
 }
 void triada_board_delay_us(void* ctx, uint32_t us) { (void)ctx; (void)us; }
+size_t triada_weather_decode(const uint16_t* durations_us, size_t count, uint8_t first_level,
+                             triada_weather_cb_t cb, void* ctx) {
+    (void)durations_us; (void)first_level; (void)ctx;
+    if(!cb || count < 8) return 0; /* receiver probe passes cb=NULL */
+    static uint32_t ws_ctr;
+    ws_ctr++;
+    triada_weather_reading_t r;
+    memset(&r, 0, sizeof(r));
+    snprintf(r.protocol, sizeof(r.protocol), "Oregon2");
+    r.data = 0x12345678ULL; r.bits = 32;
+    r.has_id = true; r.id = 0x1D20;
+    r.has_channel = true; r.channel = 1;
+    r.has_battery_low = true; r.battery_low = (ws_ctr % 4u) == 0u;
+    r.has_temp = true; r.temp_c = 21.4f + (float)(ws_ctr % 5u) * 0.1f;
+    r.has_humidity = true; r.humidity_pct = (uint8_t)(48u + (ws_ctr % 3u));
+    r.has_btn = true; r.btn = 0;
+    cb(&r, ctx);
+    return 1;
+}
 bool triada_subghz_spec_configure(triada_subghz_t* dev, bool narrow_bw) { (void)dev; (void)narrow_bw; return true; }
 bool triada_subghz_spec_measure(triada_subghz_t* dev, uint32_t freq_hz, int8_t* out_dbm, uint32_t* actual_hz, uint32_t settle_us) {
     (void)dev; (void)settle_us;

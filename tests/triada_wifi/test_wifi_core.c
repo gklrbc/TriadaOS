@@ -1,4 +1,4 @@
-/* TriadaOS - host tests for the triada_wifi pure core (MSVC, C11).
+﻿/* TriadaOS - host tests for the triada_wifi pure core (MSVC, C11).
  *
  * Covers the wifi.txt credentials parser, the 802.11 deauthentication frame
  * builder and the raw frame classifier/address extraction used by the
@@ -94,7 +94,7 @@ static void test_creds_password_first(void) {
 }
 
 static void test_creds_utf8(void) {
-    /* "Форма" / "пароль" as raw UTF-8 bytes. */
+    /* "Р¤РѕСЂРјР°" / "РїР°СЂРѕР»СЊ" as raw UTF-8 bytes. */
     static const char text[] = "ssid=\xD0\xA4\xD0\xBE\xD1\x80\xD0\xBC\xD0\xB0\n"
                                "password=\xD0\xBF\xD0\xB0\xD1\x80\xD0\xBE\xD0\xBB\xD1\x8C\n";
     static const char ssid_expect[] = "\xD0\xA4\xD0\xBE\xD1\x80\xD0\xBC\xD0\xB0";
@@ -418,6 +418,88 @@ static void test_mac_helpers(void) {
     CHECK(!triada_wifi_mac_equal(unicast, NULL));
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Time-sync wire helpers                                              */
+/* ------------------------------------------------------------------ */
+
+static void put_be32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void test_ntp_request(void) {
+    uint8_t pkt[48];
+    memset(pkt, 0xAA, sizeof(pkt));
+    triada_wifi_ntp_build_request(pkt);
+    CHECK(pkt[0] == 0x23); /* VN=4, mode=3 */
+    for (size_t i = 1; i < sizeof(pkt); i++) {
+        CHECK(pkt[i] == 0);
+    }
+}
+
+static void test_ntp_reply(void) {
+    uint8_t pkt[48];
+    int64_t epoch = 0;
+    uint32_t us = 0;
+    memset(pkt, 0, sizeof(pkt));
+    /* 2026-12-29 06:22:28 UTC = 1798438948; NTP secs = +2208988800 */
+    const uint32_t unix_sec = 1798438948u;
+    pkt[0] = 0x24; /* LI=0 VN=4 mode=4 */
+    pkt[1] = 2;    /* stratum */
+    put_be32(&pkt[40], unix_sec + 2208988800u);
+    put_be32(&pkt[44], 0x80000000u); /* 0.5 s */
+    CHECK(triada_wifi_ntp_parse_reply(pkt, sizeof(pkt), &epoch, &us));
+    CHECK(epoch == (int64_t)unix_sec);
+    CHECK(us == 500000u);
+
+    /* truncated reply */
+    CHECK(!triada_wifi_ntp_parse_reply(pkt, 47, &epoch, &us));
+    /* wrong mode (client request echoed) */
+    pkt[0] = 0x23;
+    CHECK(!triada_wifi_ntp_parse_reply(pkt, sizeof(pkt), &epoch, &us));
+    pkt[0] = 0x24;
+    /* kiss-o'-death (stratum 0) */
+    pkt[1] = 0;
+    CHECK(!triada_wifi_ntp_parse_reply(pkt, sizeof(pkt), &epoch, &us));
+    pkt[1] = 1;
+    /* pre-2020 timestamp (year 2000) */
+    put_be32(&pkt[40], 2208988800u + 946684800u);
+    CHECK(!triada_wifi_ntp_parse_reply(pkt, sizeof(pkt), &epoch, &us));
+    /* NULL safety */
+    CHECK(!triada_wifi_ntp_parse_reply(NULL, 48, &epoch, &us));
+}
+
+static void test_http_date(void) {
+    int64_t epoch = -1;
+    CHECK(triada_wifi_http_date_parse("Tue, 29 Dec 2026 06:22:28 GMT", &epoch));
+    CHECK(epoch == 1798525348LL);
+    CHECK(triada_wifi_http_date_parse("Date: Tue, 29 Dec 2026 06:22:28 GMT", &epoch));
+    CHECK(epoch == 1798525348LL);
+    CHECK(triada_wifi_http_date_parse("Mon, 01 Jan 2024 00:00:00 GMT", &epoch));
+    CHECK(epoch == 1704067200LL);
+    /* leap year: 2024-02-29 */
+    CHECK(triada_wifi_http_date_parse("Thu, 29 Feb 2024 12:34:56 GMT", &epoch));
+    CHECK(epoch == 1709210096LL);
+    /* 2038+ stays positive in int64 */
+    CHECK(triada_wifi_http_date_parse("Wed, 01 Jan 2042 00:00:00 GMT", &epoch));
+    CHECK(epoch > 2200000000LL);
+    /* seconds field without GMT tolerated */
+    CHECK(triada_wifi_http_date_parse("Tue, 29 Dec 2026 06:22:28", &epoch));
+    CHECK(epoch == 1798525348LL);
+
+    CHECK(!triada_wifi_http_date_parse(NULL, &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 29 Dec 2026 06:22:28 GMT", NULL));
+    CHECK(!triada_wifi_http_date_parse("garbage", &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 32 Dec 2026 06:22:28 GMT", &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 29 Foo 2026 06:22:28 GMT", &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 29 Dec 2026 25:22:28 GMT", &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 29 Dec 1999 06:22:28 GMT", &epoch));
+    CHECK(!triada_wifi_http_date_parse("Tue, 29 Dec 2026 06:22:28 XXX", &epoch));
+}
+
 int main(void) {
     test_creds_normal();
     test_creds_quotes();
@@ -440,6 +522,9 @@ int main(void) {
     test_frame_invalid();
     test_frame_station_rejects();
     test_mac_helpers();
+    test_ntp_request();
+    test_ntp_reply();
+    test_http_date();
 
     printf("triada_wifi core tests: %d checks passed, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

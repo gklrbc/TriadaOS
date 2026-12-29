@@ -18,14 +18,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -393,6 +394,12 @@ bool triada_wifi_connect(const char* ssid, const char* pass, uint32_t timeout_ms
     if (!ok) {
         disconnect_locked(); /* drop the half-open association */
         ESP_LOGW(TAG, "connect failed (last reason=%u)", (unsigned)s_last_reason);
+    } else {
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        char link[128];
+        if (triada_wifi_describe_link(link, sizeof(link))) {
+            ESP_LOGI(TAG, "connected: %s", link);
+        }
     }
     xSemaphoreGive(s_lock);
     return ok;
@@ -418,125 +425,359 @@ uint8_t triada_wifi_last_disconnect_reason(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* SNTP (raw UDP NTP client)                                           */
+/* Time sync: NTP over UDP + plain-HTTP Date fallback                  */
 /* ------------------------------------------------------------------ */
 
-/* Anything after 2020-01-01 UTC counts as a synchronized wall clock. */
-static bool system_time_is_sane(void) {
-    return time(NULL) > (time_t)1577836800;
-}
+#define SNTP_NTP_PORT 123
 
-/* One NTPv3 client exchange over a non-blocking lwIP UDP socket (same wire
- * format as Bruce's NTPClient: 48-byte request on port 123). Numeric hosts
- * bypass DNS (ipaddr_aton); hostnames are resolved with getaddrinfo. The
- * system time is NOT modified here. */
-static bool ntp_query(const char* host, uint32_t timeout_ms, struct timeval* out) {
+/* Resolve IPv4 literal or DNS name into dst (port applied). */
+static bool net_resolve(const char* host, uint16_t port, int socktype, struct sockaddr_in* out) {
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
-    dst.sin_port = htons(123);
+    dst.sin_port = htons(port);
     ip_addr_t ip;
     if (ipaddr_aton(host, &ip)) {
         dst.sin_addr.s_addr = ip.u_addr.ip4.addr;
     } else {
+        char svc[8];
+        snprintf(svc, sizeof(svc), "%u", (unsigned)port);
         struct addrinfo hints;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_socktype = socktype;
         struct addrinfo* res = NULL;
-        if (getaddrinfo(host, "123", &hints, &res) != 0 || res == NULL) {
-            ESP_LOGW(TAG, "SNTP: cannot resolve %s", host);
+        if (getaddrinfo(host, svc, &hints, &res) != 0 || res == NULL) {
             return false;
         }
-        memcpy(&dst, res->ai_addr, sizeof(struct sockaddr_in));
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)res->ai_addr;
+        dst.sin_addr = sin->sin_addr;
+        dst.sin_port = sin->sin_port;
         freeaddrinfo(res);
     }
+    *out = dst;
+    return true;
+}
 
+bool triada_wifi_describe_link(char* out, size_t cap) {
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (s_netif_sta == NULL) {
+        return false;
+    }
+    esp_netif_ip_info_t ip;
+    memset(&ip, 0, sizeof(ip));
+    if (esp_netif_get_ip_info(s_netif_sta, &ip) != ESP_OK || ip.ip.addr == 0) {
+        return false;
+    }
+    int n = snprintf(out, cap, "ip=" IPSTR " gw=" IPSTR, IP2STR(&ip.ip), IP2STR(&ip.gw));
+    esp_netif_dns_info_t dns;
+    memset(&dns, 0, sizeof(dns));
+    if (esp_netif_get_dns_info(s_netif_sta, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
+        if (n > 0 && (size_t)n < cap) {
+            snprintf(out + n, cap - (size_t)n, " dns=" IPSTR, IP2STR(&dns.ip.u_addr.ip4));
+        }
+    }
+    return true;
+}
+
+bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_epoch, uint32_t* out_us) {
+    if (host == NULL || out_epoch == NULL) {
+        return false;
+    }
+    if (!triada_wifi_is_connected()) {
+        ESP_LOGW(TAG, "NTP %s: wifi not connected", host);
+        return false;
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = 1500;
+    }
+    struct sockaddr_in dst;
+    if (!net_resolve(host, SNTP_NTP_PORT, SOCK_DGRAM, &dst)) {
+        ESP_LOGW(TAG, "NTP %s: cannot resolve", host);
+        return false;
+    }
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
-        ESP_LOGW(TAG, "SNTP: socket() failed (%d)", errno);
+        ESP_LOGW(TAG, "NTP %s: socket failed (errno=%d)", host, errno);
         return false;
     }
     int fl = fcntl(sock, F_GETFL, 0);
-    if (fl >= 0) fcntl(sock, F_SETFL, fl | O_NONBLOCK);
-
+    if (fl >= 0) {
+        fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+    }
     uint8_t pkt[48];
-    memset(pkt, 0, sizeof(pkt));
-    pkt[0] = 0x1B; /* LI=0, VN=3, Mode=3 (client) */
-    bool ok = false;
+    triada_wifi_ntp_build_request(pkt);
     int sent = sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&dst, sizeof(dst));
     if (sent != (int)sizeof(pkt)) {
-        ESP_LOGW(TAG, "SNTP: sendto %s failed (%d, errno=%d)", host, sent, errno);
+        ESP_LOGW(TAG, "NTP %s: send failed (%d, errno=%d)", host, sent, errno);
+        close(sock);
+        return false;
+    }
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    bool ok = false;
+    uint8_t rx[64];
+    while (esp_timer_get_time() < deadline) {
+        int n = recvfrom(sock, rx, sizeof(rx), 0, NULL, NULL);
+        if (n >= 48) {
+            if (triada_wifi_ntp_parse_reply(rx, (size_t)n, out_epoch, out_us)) {
+                ok = true;
+                break;
+            }
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            ESP_LOGW(TAG, "NTP %s: recv failed (errno=%d)", host, errno);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    close(sock);
+    if (!ok) {
+        ESP_LOGW(TAG, "NTP %s: no valid reply within %lu ms", host, (unsigned long)timeout_ms);
+    }
+    return ok;
+}
+
+/* Case-insensitive prefix test. */
+static bool ci_prefix(const char* s, const char* prefix) {
+    while (*prefix) {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeout_ms, int64_t* out_epoch) {
+    if (host == NULL || out_epoch == NULL) {
+        return false;
+    }
+    if (!triada_wifi_is_connected()) {
+        ESP_LOGW(TAG, "HTTP %s: wifi not connected", host);
+        return false;
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = 2500;
+    }
+    struct sockaddr_in dst;
+    if (!net_resolve(host, port, SOCK_STREAM, &dst)) {
+        ESP_LOGW(TAG, "HTTP %s: cannot resolve", host);
+        return false;
+    }
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) {
+        ESP_LOGW(TAG, "HTTP %s: socket failed (errno=%d)", host, errno);
+        return false;
+    }
+    int fl = fcntl(sock, F_GETFL, 0);
+    if (fl >= 0) {
+        fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+    }
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+
+    bool connected = false;
+    int rc = connect(sock, (struct sockaddr*)&dst, sizeof(dst));
+    if (rc == 0) {
+        connected = true;
+    } else if (errno == EINPROGRESS) {
+        while (esp_timer_get_time() < deadline) {
+            int64_t rem_us = deadline - esp_timer_get_time();
+            if (rem_us <= 0) {
+                break;
+            }
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sock, &wfds);
+            struct timeval tv;
+            tv.tv_sec = (time_t)(rem_us / 1000000);
+            tv.tv_usec = (suseconds_t)(rem_us % 1000000);
+            int sel = select(sock + 1, NULL, &wfds, NULL, &tv);
+            if (sel > 0) {
+                int soerr = 0;
+                socklen_t sl = sizeof(soerr);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
+                    connected = true;
+                }
+                break;
+            }
+            if (sel < 0 && errno != EINTR) {
+                break;
+            }
+        }
+    }
+    if (!connected) {
+        ESP_LOGW(TAG, "HTTP %s:%u: connect failed (errno=%d)", host, (unsigned)port, errno);
         close(sock);
         return false;
     }
 
-    uint32_t waited = 0;
-    uint8_t rx[48];
-    while (waited < timeout_ms) {
-        int n = recvfrom(sock, rx, sizeof(rx), 0, NULL, NULL);
-        if (n >= 48) {
-            ESP_LOGI(TAG, "SNTP: reply from %s (%d bytes, li/vn/mode=0x%02X stratum=%u)",
-                     host, n, (unsigned)rx[0], (unsigned)rx[1]);
-            if ((rx[0] & 0x07) == 4 && rx[1] != 0) {
-                uint32_t secs = ((uint32_t)rx[40] << 24) | ((uint32_t)rx[41] << 16) |
-                                ((uint32_t)rx[42] << 8) | (uint32_t)rx[43];
-                uint32_t frac = ((uint32_t)rx[44] << 24) | ((uint32_t)rx[45] << 16) |
-                                ((uint32_t)rx[46] << 8) | (uint32_t)rx[47];
-                if (secs > 2208988800UL + 1577836800UL) { /* after 2020-01-01 */
-                    out->tv_sec = (time_t)(secs - 2208988800UL);
-                    out->tv_usec = (suseconds_t)(((uint64_t)frac * 1000000ULL) >> 32);
-                    ok = true;
-                    break;
-                }
-                ESP_LOGW(TAG, "SNTP: %s timestamp out of range", host);
-                break;
-            }
-        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            ESP_LOGW(TAG, "SNTP: recvfrom %s failed (errno=%d)", host, errno);
+    char req[128];
+    int rl = snprintf(req, sizeof(req),
+                      "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: TriadaOS\r\nConnection: close\r\n\r\n",
+                      host);
+    if (rl <= 0 || rl >= (int)sizeof(req)) {
+        close(sock);
+        return false;
+    }
+    int off = 0;
+    while (off < rl && esp_timer_get_time() < deadline) {
+        int n = send(sock, req + off, (size_t)(rl - off), 0);
+        if (n > 0) {
+            off += n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        break;
+    }
+    if (off != rl) {
+        ESP_LOGW(TAG, "HTTP %s: send failed (errno=%d)", host, errno);
+        close(sock);
+        return false;
+    }
+
+    bool ok = false;
+    char buf[768];
+    size_t len = 0;
+    buf[0] = '\0';
+    while (len + 1 < sizeof(buf) && esp_timer_get_time() < deadline) {
+        int64_t rem_us = deadline - esp_timer_get_time();
+        if (rem_us <= 0) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
-        waited += 20;
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "SNTP: %s no valid reply within %lu ms", host, (unsigned long)timeout_ms);
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (time_t)(rem_us / 1000000);
+        tv.tv_usec = (suseconds_t)(rem_us % 1000000);
+        int sel = select(sock + 1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) {
+            if (sel < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        int n = recv(sock, buf + len, sizeof(buf) - 1 - len, 0);
+        if (n > 0) {
+            len += (size_t)n;
+            buf[len] = '\0';
+            if (strstr(buf, "\r\n\r\n") != NULL) {
+                break;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
     }
     close(sock);
+    buf[len] = '\0';
+
+    /* Find the "Date:" header (the status line cannot start with "Date:"
+     * because it begins with "HTTP/"). Also accept a leading Date line. */
+    const char* line = buf;
+    while (line != NULL && *line != '\0') {
+        const char* next = strstr(line, "\r\n");
+        if (ci_prefix(line, "date:")) {
+            const char* val = line + 5;
+            while (*val == ' ' || *val == '\t') {
+                val++;
+            }
+            if (triada_wifi_http_date_parse(val, out_epoch)) {
+                ok = true;
+            }
+            break;
+        }
+        if (next == NULL) {
+            break;
+        }
+        line = next + 2;
+        if (next[2] == '\r' && next[3] == '\n') {
+            break; /* end of headers */
+        }
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "HTTP %s: no valid Date header within %lu ms", host, (unsigned long)timeout_ms);
+    }
     return ok;
+}
+
+bool triada_wifi_set_epoch(int64_t epoch, uint32_t usec) {
+    if (epoch <= (int64_t)1577836800LL) {
+        return false;
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)epoch;
+    tv.tv_usec = (suseconds_t)(usec % 1000000u);
+    if (settimeofday(&tv, NULL) != 0) {
+        ESP_LOGW(TAG, "settimeofday failed (errno=%d)", errno);
+        return false;
+    }
+    time_t now = time(NULL);
+    const bool sane = now > (time_t)1577836800;
+    struct tm tmv;
+    gmtime_r(&now, &tmv);
+    ESP_LOGI(TAG, "clock set: %04d-%02d-%02d %02d:%02d:%02d UTC (epoch %ld)", tmv.tm_year + 1900,
+             tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (long)now);
+    return sane;
 }
 
 bool triada_wifi_sntp_sync(uint32_t timeout_ms) {
     if (!triada_wifi_is_connected()) {
+        ESP_LOGW(TAG, "SNTP: wifi not connected");
         return false;
     }
     if (timeout_ms == 0) {
         timeout_ms = TRIADA_WIFI_SNTP_TIMEOUT_DEFAULT_MS;
     }
+    /* Keep the radio out of modem sleep while waiting for UDP replies. */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    char link[128];
+    if (triada_wifi_describe_link(link, sizeof(link))) {
+        ESP_LOGI(TAG, "SNTP: link %s", link);
+    }
 
-    /* Same order as Bruce's NTPClient: pool.ntp.org via DNS first, then
-     * numeric fallbacks that work even when DNS is broken. */
-    static const char* const k_servers[] = {
-        TRIADA_WIFI_SNTP_SERVER,
+    /* Numeric first (no DNS needed), then pool.ntp.org via DNS. */
+    static const char* const ntp_servers[] = {
         "162.159.200.1", /* time.cloudflare.com */
         "216.239.35.0",  /* time.google.com */
         "129.6.15.28",   /* time-a-g.nist.gov */
+        TRIADA_WIFI_SNTP_SERVER,
     };
-    uint32_t per = timeout_ms / (uint32_t)(sizeof(k_servers) / sizeof(k_servers[0]));
-    if (per < 1200u) per = 1200u;
-    if (per > 3000u) per = 3000u;
-
-    for (size_t i = 0; i < sizeof(k_servers) / sizeof(k_servers[0]); i++) {
-        struct timeval tv;
-        memset(&tv, 0, sizeof(tv));
-        if (ntp_query(k_servers[i], per, &tv)) {
-            settimeofday(&tv, NULL);
-            const bool sane = system_time_is_sane();
-            ESP_LOGI(TAG, "SNTP synced via %s (epoch %ld)", k_servers[i], (long)tv.tv_sec);
-            return sane;
+    uint32_t ntp_per = (timeout_ms * 6u / 10u) / 4u;
+    if (ntp_per < 800u) ntp_per = 800u;
+    if (ntp_per > 1500u) ntp_per = 1500u;
+    for (size_t i = 0; i < sizeof(ntp_servers) / sizeof(ntp_servers[0]); i++) {
+        int64_t epoch = 0;
+        uint32_t us = 0;
+        if (triada_wifi_ntp_query(ntp_servers[i], ntp_per, &epoch, &us)) {
+            ESP_LOGI(TAG, "SNTP: %s replied (epoch %ld)", ntp_servers[i], (long)epoch);
+            return triada_wifi_set_epoch(epoch, us);
         }
     }
-    ESP_LOGW(TAG, "SNTP failed: no server answered within %lu ms", (unsigned long)timeout_ms);
+
+    /* UDP/123 filtered? Fall back to the Date header of a plain HTTP reply. */
+    static const char* const http_hosts[] = {"1.1.1.1", "1.0.0.1"};
+    uint32_t http_per = (timeout_ms * 4u / 10u) / 2u;
+    if (http_per < 1200u) http_per = 1200u;
+    if (http_per > 3000u) http_per = 3000u;
+    for (size_t i = 0; i < sizeof(http_hosts) / sizeof(http_hosts[0]); i++) {
+        int64_t epoch = 0;
+        if (triada_wifi_http_time_query(http_hosts[i], 80, http_per, &epoch)) {
+            ESP_LOGI(TAG, "HTTP time: %s replied (epoch %ld)", http_hosts[i], (long)epoch);
+            return triada_wifi_set_epoch(epoch, 0);
+        }
+    }
+    ESP_LOGW(TAG, "SNTP failed: no NTP or HTTP time source answered");
     return false;
 }
 

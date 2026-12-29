@@ -4,6 +4,7 @@
 
 #include "apps_internal.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -120,38 +121,10 @@ static void wifi_edit_start(TriadaUi* ui) {
     ui_text_input(ui, "WiFi network (SSID)", s_edit_ssid, false, 32, wifi_edit_ssid_done, NULL);
 }
 
-static void wifi_sntp_run(TriadaUi* ui) {
-    char ssid[33], pass[65];
-    if(!wifi_load_creds(ssid, sizeof(ssid), pass, sizeof(pass))) {
-        triada_ui_toast(ui, "No wifi.txt on SD");
-        return;
-    }
-    if(!triada_wifi_connect(ssid, pass, 15000)) {
-        uint8_t r = triada_wifi_last_disconnect_reason();
-        if(r == 15) triada_ui_toast(ui, "Wrong password");
-        else if(r == 201) triada_ui_toast(ui, "Network not found");
-        else if(r == 0) triada_ui_toast(ui, "No answer from network");
-        else {
-            char msg[40];
-            snprintf(msg, sizeof(msg), "Connect failed (r=%u)", (unsigned)r);
-            triada_ui_toast(ui, msg);
-        }
-        return;
-    }
-    /* Give DHCP/DNS a moment to settle (Bruce waits before NTP as well). */
-    triada_board_delay_us(NULL, 300000);
-    bool ok = triada_wifi_sntp_sync(10000);
-    triada_wifi_disconnect();
-    if(ok) {
-        triada_ui_time_changed(ui);
-        triada_ui_toast(ui, "Time synced (SNTP)");
-    } else {
-        triada_ui_toast(ui, "SNTP sync failed");
-    }
-}
-
 static TriadaScreen* wifi_scan_screen(void);
 static TriadaScreen* wifi_deauth_screen(void);
+static TriadaScreen* wifi_sync_screen(void);
+
 
 static bool wifi_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
@@ -166,7 +139,11 @@ static bool wifi_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tria
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
         switch((int)s_menu_list.sel) {
         case WIFI_ITEM_SNTP:
-            wifi_sntp_run(ui);
+            if(!wifi_creds_present()) {
+                triada_ui_toast(ui, "No wifi.txt on SD");
+                return true;
+            }
+            ui_push(ui, wifi_sync_screen(), +1);
             return true;
         case WIFI_ITEM_SCAN:
             ui_push(ui, wifi_scan_screen(), +1);
@@ -256,6 +233,237 @@ static TriadaScreen k_wifi_menu = {
     .title = "WiFi",
     .hints = "UP/DW move   SEL open   hold UP back",
 };
+
+/* ------------------------------------------------------------------------- */
+/* Time sync screen: one blocking network step per tick, live log lines      */
+/* ------------------------------------------------------------------------- */
+
+#define WIFI_SYNC_LOG_MAX 9
+#define WIFI_SYNC_LOG_LEN 66
+#define WIFI_SYNC_NTP_COUNT 4
+#define WIFI_SYNC_HTTP_COUNT 2
+#define SYNC_STEP_CONNECT 0
+#define SYNC_STEP_NTP_FIRST 1
+#define SYNC_STEP_HTTP_FIRST (SYNC_STEP_NTP_FIRST + WIFI_SYNC_NTP_COUNT)
+#define SYNC_STEP_DONE (SYNC_STEP_HTTP_FIRST + WIFI_SYNC_HTTP_COUNT)
+
+static const char* const k_sync_ntp_hosts[WIFI_SYNC_NTP_COUNT] = {
+    "162.159.200.1", "216.239.35.0", "129.6.15.28", "pool.ntp.org"};
+static const char* const k_sync_http_hosts[WIFI_SYNC_HTTP_COUNT] = {"1.1.1.1", "1.0.0.1"};
+
+static struct {
+    char ssid[33];
+    char pass[65];
+    int step;
+    bool ok;
+    bool done;
+    int log_count;
+    char log[WIFI_SYNC_LOG_MAX][WIFI_SYNC_LOG_LEN];
+    char status[40];
+} s_sync;
+
+static void sync_log(const char* fmt, ...) {
+    char buf[WIFI_SYNC_LOG_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if(s_sync.log_count < WIFI_SYNC_LOG_MAX) {
+        snprintf(s_sync.log[s_sync.log_count], WIFI_SYNC_LOG_LEN, "%s", buf);
+        s_sync.log_count++;
+        return;
+    }
+    memmove(s_sync.log[0], s_sync.log[1], sizeof(s_sync.log[0]) * (WIFI_SYNC_LOG_MAX - 1));
+    snprintf(s_sync.log[WIFI_SYNC_LOG_MAX - 1], WIFI_SYNC_LOG_LEN, "%s", buf);
+}
+
+static void sync_finish(TriadaUi* ui) {
+    s_sync.done = true;
+    s_sync.step = SYNC_STEP_DONE;
+    triada_wifi_disconnect();
+    if(s_sync.ok) {
+        snprintf(s_sync.status, sizeof(s_sync.status), "Time synced");
+        sync_log("Clock updated");
+        if(ui) triada_ui_time_changed(ui);
+    } else {
+        snprintf(s_sync.status, sizeof(s_sync.status), "Sync failed");
+        sync_log("No time source answered");
+    }
+    if(ui) ui->dirty = true;
+}
+
+static void wifi_sync_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    memset(&s_sync, 0, sizeof(s_sync));
+    char ssid[33], pass[65];
+    if(!wifi_load_creds(ssid, sizeof(ssid), pass, sizeof(pass))) {
+        s_sync.done = true;
+        s_sync.step = SYNC_STEP_DONE;
+        s_sync.ok = false;
+        snprintf(s_sync.status, sizeof(s_sync.status), "No wifi.txt on SD");
+        sync_log("Save WiFi credentials first");
+        ui->dirty = true;
+        return;
+    }
+    snprintf(s_sync.ssid, sizeof(s_sync.ssid), "%s", ssid);
+    snprintf(s_sync.pass, sizeof(s_sync.pass), "%s", pass);
+    s_sync.step = SYNC_STEP_CONNECT;
+    snprintf(s_sync.status, sizeof(s_sync.status), "Connecting...");
+    sync_log("SSID %.28s", s_sync.ssid);
+    ui->dirty = true;
+}
+
+static void wifi_sync_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    if(!s_sync.done) {
+        /* Left while a step was still pending: drop the association. */
+        s_sync.done = true;
+        triada_wifi_disconnect();
+    }
+}
+
+static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    (void)now_ms;
+    if(s_sync.done) return false;
+
+    if(s_sync.step == SYNC_STEP_CONNECT) {
+        if(!triada_wifi_connect(s_sync.ssid, s_sync.pass, 15000)) {
+            uint8_t r = triada_wifi_last_disconnect_reason();
+            const char* why = (r == 15) ? "Wrong password" : (r == 201) ? "Network not found" : "Connect failed";
+            sync_log("%s (r=%u)", why, (unsigned)r);
+            snprintf(s_sync.status, sizeof(s_sync.status), "Connect failed");
+            s_sync.ok = false;
+            s_sync.done = true;
+            s_sync.step = SYNC_STEP_DONE;
+            ui->dirty = true;
+            return true;
+        }
+        char link[96];
+        if(triada_wifi_describe_link(link, sizeof(link))) {
+            /* The screen fits ~36 chars: split "ip/gw" and "dns" onto two lines. */
+            char* dns = strstr(link, " dns=");
+            if(dns) {
+                *dns = '\0';
+                sync_log("%s", link);
+                sync_log("%s", dns + 1);
+            } else {
+                sync_log("%s", link);
+            }
+        } else {
+            sync_log("Connected (no IP info)");
+        }
+        snprintf(s_sync.status, sizeof(s_sync.status), "WiFi ok, syncing...");
+        s_sync.step = SYNC_STEP_NTP_FIRST;
+        return true;
+    }
+
+    if(s_sync.step >= SYNC_STEP_NTP_FIRST && s_sync.step < SYNC_STEP_HTTP_FIRST) {
+        const int idx = s_sync.step - SYNC_STEP_NTP_FIRST;
+        const char* host = k_sync_ntp_hosts[idx];
+        int64_t epoch = 0;
+        uint32_t us = 0;
+        if(triada_wifi_ntp_query(host, 1200, &epoch, &us)) {
+            sync_log("NTP %s ok", host);
+            if(triada_wifi_set_epoch(epoch, us)) {
+                sync_log("Clock set (UTC)");
+                s_sync.ok = true;
+            } else {
+                sync_log("settimeofday failed");
+                s_sync.ok = false;
+            }
+            sync_finish(ui);
+            return true;
+        }
+        sync_log("NTP %s no reply", host);
+        s_sync.step++;
+        return true;
+    }
+
+    if(s_sync.step >= SYNC_STEP_HTTP_FIRST && s_sync.step < SYNC_STEP_DONE) {
+        const int idx = s_sync.step - SYNC_STEP_HTTP_FIRST;
+        const char* host = k_sync_http_hosts[idx];
+        int64_t epoch = 0;
+        if(triada_wifi_http_time_query(host, 80, 2500, &epoch)) {
+            sync_log("HTTP %s ok", host);
+            if(triada_wifi_set_epoch(epoch, 0)) {
+                sync_log("Clock set (UTC)");
+                s_sync.ok = true;
+            } else {
+                sync_log("settimeofday failed");
+                s_sync.ok = false;
+            }
+            sync_finish(ui);
+            return true;
+        }
+        sync_log("HTTP %s no reply", host);
+        s_sync.step++;
+        if(s_sync.step >= SYNC_STEP_DONE) {
+            s_sync.ok = false;
+            sync_finish(ui);
+            return true;
+        }
+        return true;
+    }
+
+    s_sync.done = true;
+    return false;
+}
+
+static bool wifi_sync_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if(s_sync.done && key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        ui_pop(ui);
+        return true;
+    }
+    return false;
+}
+
+static void wifi_sync_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 10;
+    int y = r.y + 3;
+    uint16_t scol = s_sync.done ? (s_sync.ok ? th->green : th->red) : th->accent_hi;
+    gfx_text(c, x, y, s_sync.status, th->font_text, scol);
+    if(!s_sync.done) {
+        /* Busy indicator on the right while a step is pending. */
+        gfx_text(c, TRIADA_SCREEN_W - x - gfx_text_width("...", th->font_text), y, "...", th->font_text, th->dim);
+    }
+    gfx_hline(c, x, r.y + 18, TRIADA_SCREEN_W - 2 * x, th->border);
+    int ly = r.y + 22;
+    for(int i = 0; i < s_sync.log_count; i++) {
+        const char* line = s_sync.log[i];
+        uint16_t col = th->dim;
+        if(strstr(line, " ok") != NULL || strcmp(line, "Clock updated") == 0) col = th->green;
+        else if(strstr(line, "no reply") != NULL || strstr(line, "fail") != NULL ||
+                strstr(line, "Wrong") != NULL || strstr(line, "not found") != NULL)
+            col = th->yellow;
+        gfx_text_clip(c, x, ly, TRIADA_SCREEN_W - 2 * x, line, th->font_text, col);
+        ly += 12;
+    }
+}
+
+static const TriadaScreenOps k_wifi_sync_ops = {
+    .name = "wifi-sync",
+    .enter = wifi_sync_enter,
+    .exit = wifi_sync_exit,
+    .input = wifi_sync_input,
+    .draw = wifi_sync_draw,
+    .tick = wifi_sync_tick,
+};
+
+static TriadaScreen k_wifi_sync = {
+    .ops = &k_wifi_sync_ops,
+    .title = "WiFi time sync",
+    .hints = "hold UP back   SEL close when done",
+};
+
+static TriadaScreen* wifi_sync_screen(void) {
+    return &k_wifi_sync;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Scan networks                                                             */

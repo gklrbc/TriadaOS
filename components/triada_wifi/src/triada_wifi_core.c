@@ -275,3 +275,159 @@ bool triada_wifi_frame_station(const triada_wifi_frame_info_t* info,
     memcpy(out_bssid, bss, TRIADA_WIFI_MAC_LEN);
     return true;
 }
+
+/* ------------------------------------------------------------------ */
+/* Time-sync wire helpers (NTPv4 client packet + HTTP Date header)      */
+/* ------------------------------------------------------------------ */
+
+static uint32_t ts_be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+void triada_wifi_ntp_build_request(uint8_t pkt[48]) {
+    if (!pkt) {
+        return;
+    }
+    memset(pkt, 0, 48);
+    /* LI = 0, VN = 4, Mode = 3 (client) - same first byte as Arduino's
+     * NTPClient used by Bruce. */
+    pkt[0] = 0x23;
+}
+
+bool triada_wifi_ntp_parse_reply(const uint8_t pkt[48], size_t len, int64_t* out_epoch, uint32_t* out_us) {
+    if (pkt == NULL || len < 48 || out_epoch == NULL) {
+        return false;
+    }
+    const uint8_t mode = (uint8_t)(pkt[0] & 0x07u);
+    if (mode != 4u) {
+        return false; /* not a server reply */
+    }
+    if (pkt[1] == 0u || pkt[1] > 15u) {
+        return false; /* kiss-o'-death / unsynchronised server */
+    }
+    const uint32_t secs = ts_be32(&pkt[40]); /* transmit timestamp, NTP era 0 */
+    const uint32_t frac = ts_be32(&pkt[44]);
+    /* Reject anything before 2020-01-01 (unset / bogus clock). */
+    if (secs <= (uint32_t)(2208988800UL + 1577836800UL)) {
+        return false;
+    }
+    *out_epoch = (int64_t)(secs - 2208988800UL);
+    if (out_us != NULL) {
+        *out_us = (uint32_t)(((uint64_t)frac * 1000000ULL) >> 32);
+    }
+    return true;
+}
+
+/* Days since 1970-01-01 for a proleptic Gregorian civil date (Hinnant). */
+static int64_t civil_days(int y, unsigned m, unsigned d) {
+    y -= (m <= 2u) ? 1 : 0;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153u * (m + (m > 2u ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097LL + (int64_t)doe - 719468LL;
+}
+
+static int month_from_name(const char* s) {
+    static const char* const names[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    for (int i = 0; i < 12; i++) {
+        if ((s[0] | 0x20) == (names[i][0] | 0x20) && (s[1] | 0x20) == (names[i][1] | 0x20) &&
+            (s[2] | 0x20) == (names[i][2] | 0x20)) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+bool triada_wifi_http_date_parse(const char* value, int64_t* out_epoch) {
+    if (value == NULL || out_epoch == NULL) {
+        return false;
+    }
+    const char* p = value;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    /* Optional "Date:" field name. */
+    if ((p[0] | 0x20) == 'd' && (p[1] | 0x20) == 'a' && (p[2] | 0x20) == 't' && (p[3] | 0x20) == 'e' &&
+        p[4] == ':') {
+        p += 5;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+    }
+    /* Optional day-of-week, comma separated ("Tue, "). */
+    const char* q = p;
+    while ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')) {
+        q++;
+    }
+    if (*q == ',') {
+        p = q + 1;
+        while (*p == ' ') {
+            p++;
+        }
+    }
+    /* day */
+    unsigned day = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9' && digits < 2) {
+        day = day * 10u + (unsigned)(*p - '0');
+        p++;
+        digits++;
+    }
+    if (digits == 0 || *p != ' ') {
+        return false;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    const int month = month_from_name(p);
+    if (month == 0) {
+        return false;
+    }
+    p += 3;
+    if (*p != ' ') {
+        return false;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    int year = 0;
+    digits = 0;
+    while (*p >= '0' && *p <= '9' && digits < 4) {
+        year = year * 10 + (int)(*p - '0');
+        p++;
+        digits++;
+    }
+    if (digits != 4 || *p != ' ') {
+        return false;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    unsigned hh = 0, mm = 0, ss = 0;
+    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] != ':' || p[3] < '0' || p[3] > '9' ||
+        p[4] < '0' || p[4] > '9' || p[5] != ':' || p[6] < '0' || p[6] > '9' || p[7] < '0' || p[7] > '9') {
+        return false;
+    }
+    hh = (unsigned)((p[0] - '0') * 10 + (p[1] - '0'));
+    mm = (unsigned)((p[3] - '0') * 10 + (p[4] - '0'));
+    ss = (unsigned)((p[6] - '0') * 10 + (p[7] - '0'));
+    p += 8;
+    /* RFC 1123 requires " GMT" (case-insensitive); tolerate trailing text. */
+    if (*p == ' ') {
+        p++;
+        if ((p[0] | 0x20) != 'g' || (p[1] | 0x20) != 'm' || (p[2] | 0x20) != 't') {
+            return false;
+        }
+    }
+    if (day < 1u || day > 31u || hh > 23u || mm > 59u || ss > 60u || year < 2020 || year > 2199) {
+        return false;
+    }
+    if (ss == 60u) {
+        ss = 59u; /* leap second: clamp */
+    }
+    const int64_t days = civil_days(year, (unsigned)month, day);
+    *out_epoch = days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss;
+    return true;
+}

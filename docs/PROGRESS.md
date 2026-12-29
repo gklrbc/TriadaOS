@@ -154,3 +154,40 @@
 ### Дальше
 - Проверить на железе: спектрограмму (7 полос, палитра, пауза), IR (светодиоды в простое не
   горят, отправка/джеммер работают), WiFi SNTP (по логам видно, какой сервер ответил).
+
+### Четвёртый раунд по железу (29.12)
+- **IR — полярность**: драйвер IR-светодиодов Triada активен **высоким** уровнем (LED_ON = HIGH,
+  как в Bruce `boards/triada` и в Momentum IR HAL). В прошлом раунде полярность была понята
+  наоборот; теперь `invert_out = false` для передачи и джеммера, `eot_level = 0`, а GPIO17
+  паркуется в **LOW** при старте (`triada_ir_hw_init()` вызывается из `app_main`) и после каждой
+  передачи / остановки джеммера — в простое светодиоды не горят.
+- **WiFi / SNTP**: новое окно **WiFi → Sync time** — по одному сетевому шагу за тик с живым
+  логом (SSID, `ip=… gw=…`, `dns=…`, результат каждого сервера): числовые NTP 162.159.200.1 /
+  216.239.35.0 / 129.6.15.28, затем pool.ntp.org (DNS), при недоступности UDP/123 — **HTTP-фолбэк**
+  (TCP/80 к 1.1.1.1 / 1.0.0.1, разбор заголовка `Date`); после `settimeofday` проверка и лог
+  UTC-времени. В ядро добавлены чистые парсеры NTP-ответа и HTTP Date (host-тесты: 189 проверок),
+  в ESP-часть — `triada_wifi_ntp_query`, `triada_wifi_http_time_query`, `triada_wifi_set_epoch`,
+  `triada_wifi_describe_link`; после connect лог `connected: ip=… gw=… dns=…`.
+- **Sub-GHz Receiver (Read / replay) в стиле Momentum**: верхняя плашка «частота / модуляция
+  (AM650/AM270) / RSSI», живой список принятых сигналов (Princeton, CAME, Nice FLO, GateTX,
+  Linear, PWM: биты, ключ, повторы; инверсные/PWM — как RAW), SEL — карточка сигнала (ключ
+  крупно, биты/TE/частота, кнопки **Replay / Save .sub / Delete**). **hold SEL** (или LEFT) —
+  Config: частота (8 пресетов + Custom MHz с клавиатуры; LEFT/RIGHT листают пресеты на месте),
+  модуляция, повторы. Погодные пакеты в общий список не попадают — они идут в отдельный экран.
+- **Read weather station**: портированы 26 декодеров Flipper Weather Station в чистый C11
+  (`components/triada_subghz/src/triada_weather.c`): Oregon v1/2/3, LaCrosse TX / TX141TH-Bv2,
+  Acurite 592TXR/606TX/609TXC/986/5n1, Ambient Weather, Bresser 3CH, Nexus-TH, GT-WT02/03,
+  ThermoPRO-TX4, Solight TE44, Auriol HG0601/AHFL, Kedsum-TH, EMOS E601x, TX8300, Wendox W6726,
+  Vauno EN8822C, BL999, inFactory-TH. Экран слушает 433.920 / 434.420 / 315.000 / 868.300 МГц
+  (LEFT/RIGHT), показывает список датчиков (протокол, ID, температура/влажность) и нижнюю строку
+  (канал, батарея, биты, число обновлений).
+- **UI core**: после завершения анимации перехода экран перерисовывается заново (состояние,
+  изменившееся в tick во время слайда, больше не теряется — ловилось на окне синхронизации WiFi),
+  тост рисуется поверх финального кадра.
+- **Momentum на SD**: `apps/SubGhz/weather_station.fap` уже лежит на карте, SHA-256 совпадает с
+  `files.txt` — не трогал.
+- Тесты: `triada_weather` — 625 проверок, 0 падений (26/26 декодеров, 24 round-trip + битые CRC +
+  шум; Oregon-v1 и EMOS E601x — только шумовой тест, без синтетического кадра); `host_smoke`
+  (MSVC ASan, 9 туров + 60 000 случайных шагов) PASS; `triada_subghz` 928, `triada_wifi` 189,
+  `triada_ir`, `triada_nrf24` 557+689, `triada_ble` 146 — без падений. Прошивка собирается:
+  `triadaos.bin` 0x12b500 (~1.23 МБ), merged `triadaos_merged.bin` 1 357 056 Б.

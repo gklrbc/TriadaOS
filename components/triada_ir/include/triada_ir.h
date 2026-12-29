@@ -204,6 +204,11 @@ bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated);
 /* Stop the jammer and release its RMT channel / GPIO. */
 void triada_ir_jammer_stop(void);
 
+/* Park GPIO17 LOW as a plain output so the active-high IR LED driver stays
+ * off. Call once at boot (the transmit / jammer paths park the pin
+ * themselves after every use). */
+void triada_ir_hw_init(void);
+
 #ifdef __cplusplus
 }
 #endif

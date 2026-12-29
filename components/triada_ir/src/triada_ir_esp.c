@@ -61,6 +61,25 @@ static rmt_channel_handle_t s_jam_chan = NULL;
  * referencing the payload. */
 static rmt_symbol_word_t s_jam_sym[IR_JAM_SYMBOLS];
 
+/* Park GPIO17 as a plain output driven LOW: the active-high IR LED driver
+ * transistor is cut off, so the blaster LEDs stay dark in idle. Called at
+ * boot, after every transmission and after the jammer stops. */
+static void ir_tx_park_low(void) {
+    gpio_config_t park = {
+        .pin_bit_mask = 1ULL << TRIADA_IR_TX_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&park);
+    gpio_set_level((gpio_num_t)TRIADA_IR_TX_GPIO, 0);
+}
+
+void triada_ir_hw_init(void) {
+    ir_tx_park_low();
+}
+
 /* ------------------------------------------------------------------ */
 /* TX (GPIO17)                                                         */
 /* ------------------------------------------------------------------ */
@@ -151,11 +170,11 @@ bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrie
         .resolution_hz = IR_RMT_RESOLUTION_HZ,
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
         .trans_queue_depth = 4,
-        /* The Triada IR LED driver is active-low: GPIO LOW lights the LED.
-         * Inverting the RMT output keeps the LED off while idle (level 0 ->
-         * pin HIGH) and pulses it during marks. */
+        /* Triada IR blaster LEDs are driven active-HIGH (transistor driver,
+         * LED_ON = HIGH, same as Bruce's Triada target and Momentum's IR
+         * HAL): idle level 0 keeps the LEDs off between frames. */
         .flags = {
-            .invert_out = true,
+            .invert_out = false,
         },
     };
     esp_err_t err = rmt_new_tx_channel(&chan_cfg, &chan);
@@ -190,16 +209,8 @@ bool triada_ir_tx_send(const uint16_t* timings_us, size_t count, uint32_t carrie
         if (enc) rmt_del_encoder(enc);
         rmt_del_channel(chan);
     }
-    /* Park GPIO17 HIGH so the active-low IR LED driver stays off while idle. */
-    gpio_config_t park = {
-        .pin_bit_mask = 1ULL << TRIADA_IR_TX_GPIO,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&park);
-    gpio_set_level((gpio_num_t)TRIADA_IR_TX_GPIO, 1);
+    /* Park GPIO17 LOW: the active-high IR LED driver stays off while idle. */
+    ir_tx_park_low();
     heap_caps_free(syms);
     return err == ESP_OK;
 }
@@ -433,7 +444,7 @@ bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) {
         .mem_block_symbols = IR_RMT_MEM_SYMBOLS,
         .trans_queue_depth = 4,
         .flags = {
-            .invert_out = true, /* active-low IR LED driver: low = light on */
+            .invert_out = false, /* active-high LED driver: idle low = off */
         },
     };
     if (rmt_new_tx_channel(&cfg, &s_jam_chan) != ESP_OK) {
@@ -524,15 +535,7 @@ void triada_ir_jammer_stop(void) {
         s_jam_enc = NULL;
     }
     s_jam_chan = NULL;
-    /* Park GPIO17 HIGH: active-low IR LED driver off while idle. */
-    gpio_config_t park = {
-        .pin_bit_mask = 1ULL << TRIADA_IR_TX_GPIO,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&park);
-    gpio_set_level((gpio_num_t)TRIADA_IR_TX_GPIO, 1);
+    /* Park GPIO17 LOW: active-high LED driver off while idle. */
+    ir_tx_park_low();
     ESP_LOGI(TAG, "IR jammer stopped");
 }

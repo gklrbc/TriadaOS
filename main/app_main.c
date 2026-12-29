@@ -12,6 +12,7 @@
 
 #include "triada_apps.h"
 #include "triada_board.h"
+#include "triada_ir.h"
 #include "triada_ui.h"
 
 static const char* TAG = "TriadaOS";
@@ -111,6 +112,9 @@ static void show_splash(const TriadaSettings* s) {
 }
 
 void app_main(void) {
+    /* Blaster LEDs are active-high: drive GPIO17 low right away so they never
+     * glow while idle (before NVS/display init). */
+    triada_ir_hw_init();
     esp_err_t nvs = nvs_flash_init();
     if(nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();

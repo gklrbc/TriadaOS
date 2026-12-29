@@ -193,11 +193,43 @@ bool triada_wifi_is_connected(void);
  * "AP not found" (201). */
 uint8_t triada_wifi_last_disconnect_reason(void);
 
-/* Synchronize the system clock via SNTP ("pool.ntp.org") using
- * esp_netif_sntp; must be called while connected. timeout_ms bounds the
- * wait; 0 selects the default (10 s). On success the ESP system time is set
- * (settimeofday via lwIP SNTP). */
+/* Synchronize the system clock while connected. Chains numeric NTP servers
+ * (Cloudflare, Google, NIST), pool.ntp.org via DNS, then plain-HTTP Date
+ * probes (1.1.1.1 / 1.0.0.1) as a fallback when UDP/123 is filtered.
+ * timeout_ms bounds the whole budget (0 -> 10 s). Sets the clock via
+ * settimeofday on success. */
 bool triada_wifi_sntp_sync(uint32_t timeout_ms);
+
+/* ------------------------------------------------------------------ */
+/* Time sync helpers (host-testable wire parsing + ESP probes)          */
+/* ------------------------------------------------------------------ */
+
+/* Build a 48-byte NTPv4 client request (VN=4, mode=3). */
+void triada_wifi_ntp_build_request(uint8_t pkt[48]);
+
+/* Parse an NTP server reply: mode=4, stratum 1..15, transmit timestamp
+ * after 2020-01-01. Fills Unix epoch seconds and optional microseconds. */
+bool triada_wifi_ntp_parse_reply(const uint8_t pkt[48], size_t len, int64_t* out_epoch, uint32_t* out_us);
+
+/* Parse an HTTP Date header value ("Tue, 29 Dec 2026 06:22:28 GMT", optional
+ * "Date:" prefix) into Unix epoch seconds (UTC). */
+bool triada_wifi_http_date_parse(const char* value, int64_t* out_epoch);
+
+/* One non-blocking UDP NTP exchange with host (IPv4 literal or DNS name),
+ * timeout_ms budget (0 -> 1500). Requires an active connection. Does NOT
+ * modify the system clock. */
+bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_epoch, uint32_t* out_us);
+
+/* Plain-HTTP time probe: TCP connect to host:port (numeric IP skips DNS),
+ * GET / and read the Date response header. Used as a fallback when UDP/123
+ * is filtered. Does NOT modify the system clock. */
+bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeout_ms, int64_t* out_epoch);
+
+/* Apply a Unix epoch to the system clock (settimeofday) and verify it took. */
+bool triada_wifi_set_epoch(int64_t epoch, uint32_t usec);
+
+/* Human-readable link summary ("ip=... gw=... dns=...") for logs/screens. */
+bool triada_wifi_describe_link(char* out, size_t cap);
 
 /* ------------------------------------------------------------------ */
 /* Scan                                                                */

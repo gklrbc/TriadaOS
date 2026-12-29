@@ -432,7 +432,11 @@ bool triada_ui_tick(TriadaUi* ui) {
         }
         if(p >= 1000u) {
             ui->anim_active = false;
+            /* A screen tick may have changed state during the slide: render the
+             * final frame now so the settled screen never shows stale content. */
+            render_current(ui, &ui->c_new);
             memcpy(ui->fb_disp, ui->fb_new, fb_bytes);
+            draw_toast(ui, &ui->c_disp);
         }
         return true;
     }

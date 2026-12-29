@@ -273,11 +273,15 @@ static void tour_files(void) {
 
 static void tour_wifi(void) {
     open_app(2);
-    sweep_list(5); /* SNTP, Scan, Deauth, Edit, wifi.txt */
+    /* Sync time screen: one network step per tick, live log; stub NTP answers */
+    k_ok(); /* Sync time (SNTP) -> WiFi time sync screen */
+    advance(500);
+    k_ok(); /* SEL close when done -> WiFi menu */
+    advance(260);
     /* Edit credentials: keyboard -> type -> next keyboard -> type -> save */
-    k_up();
-    k_up();
-    k_up(); /* back to Edit row (item 3) */
+    k_down();
+    k_down();
+    k_down(); /* Edit row (index 3) */
     k_ok();
     advance(300);
     k_ok();
@@ -291,18 +295,18 @@ static void tour_wifi(void) {
     k_ok();
     k_oklong(); /* password done -> saved */
     advance(300);
-    /* scan + deauth flow */
+    /* Scan networks (row 2) */
     k_up();
-    k_up();
-    k_ok(); /* Scan networks */
+    k_ok();
     advance(300);
     k_down();
     k_ok(); /* rescan */
     advance(300);
     k_back();
     advance(260);
+    /* Deauth AP picker (row 3) */
     k_down();
-    k_ok(); /* Deauth AP picker */
+    k_ok();
     advance(300);
     k_ok(); /* pick AP -> clients */
     advance(300);
@@ -384,25 +388,55 @@ static void tour_subghz(void) {
     advance(500);
     k_back();
     advance(260);
-    /* Read / replay */
+    /* Receiver (Read / replay): stub emits a CAME burst, quiet timeout adds it */
     k_down();
     k_ok();
+    advance(1000);
+    k_down();
+    k_up();
+    k_ok(); /* open signal info */
     advance(300);
-    sweep_list(6);
-    for(int i = 0; i < 6; i++) k_up();
-    k_down();
-    k_ok(); /* start recording */
-    advance(600);
-    k_down();
-    k_down();
-    k_ok(); /* save .sub -> keyboard */
+    k_down(); /* Save .sub */
+    k_ok(); /* keyboard */
     advance(300);
     k_ok();
-    k_oklong();
+    k_oklong(); /* save */
     advance(300);
-    k_down();
+    k_up(); /* Replay */
     k_ok(); /* replay */
-    advance(150);
+    advance(200);
+    k_down();
+    k_down(); /* Delete */
+    k_ok(); /* delete -> back to receiver */
+    advance(300);
+    k_left(); /* Config (SEL+UP chord) */
+    advance(300);
+    k_right(); /* quick frequency cycle on row 0 */
+    k_ok(); /* frequency picker */
+    advance(300);
+    k_down();
+    k_ok(); /* select next favorite -> back to config */
+    advance(300);
+    k_down();
+    k_ok(); /* modulation toggle */
+    k_down();
+    k_ok(); /* repeats cycle */
+    k_back(); /* config -> receiver resumes */
+    advance(1000);
+    k_right(); /* quick modulation toggle */
+    advance(500);
+    k_back();
+    advance(260);
+    /* Read weather station */
+    k_down();
+    k_ok();
+    advance(1400);
+    k_down();
+    k_up();
+    k_left(); /* next weather frequency */
+    advance(1400);
+    k_right();
+    advance(1400);
     k_back();
     advance(260);
     /* Analyzer */

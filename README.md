@@ -8,27 +8,32 @@ TriadaOS is the third firmware on the device: Momentum stays in `factory`, Triad
 into the Dual Boot pool from a `.bin` on the SD card (`/ext/firmware/`). Return to Momentum —
 press Reset while holding UP.
 
-## Features (planned / in progress)
+## Features
 
 - Full-screen 320x170 UI (dark minimal, blue accent): desktop with widgets, app menu, status bar,
   toasts, on-screen keyboard, smooth transitions.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
-- **Sub-GHz (CC1101)**: RSSI spectrum (64 points around the active frequency) with
-  **spectrogram/waterfall** view (classic heat palette; SEL toggles Bars/WF), **Frequency
-  Analyzer** (peak frequency + dBm with sub-step interpolation), record/replay OOK (290–930 MHz),
-  save captured signals as Flipper `.sub` (RAW / static protocols), on-device protocol analyzer
-  (Princeton/PWM, CAME 12/24, Nice FLO, GateTX, Linear: TE, bits, key, repeats, inverted polarity),
-  PWM brute force (bits, TE, start key, count, repeats), `.sub` browser/replay + analyze from file
-  (315 / 433.92 / 868.3 / 915 MHz).
+- **Sub-GHz (CC1101)**: full-screen **RF Spectrogram** ported from Momentum (128 bins,
+  7 bands: 315/390/433 WIDE, 433 ISM, UHF WIDE, 868 ISM, 915 ISM; per-bin synthesizer
+  calibration, Momentum heat palette, pause, peak MHz/dBm), RSSI spectrum (64 points),
+  calibrated **Frequency Analyzer** (peak frequency + dBm), live **Receiver** in Momentum style:
+  frequency / modulation / RSSI strip and decoded signal history (Princeton, CAME 12/24,
+  Nice FLO, GateTX, Linear, generic PWM), signal info with **Replay / Save .sub / Delete**,
+  receiver config with 8 frequency presets + custom MHz, AM650/AM270 and replay repeats,
+  **Read weather station** (Oregon v1/v2/v3, LaCrosse, Acurite, Bresser, Ambient Weather and
+  more - see `components/triada_subghz/include/triada_weather.h`), on-device protocol analyzer,
+  PWM brute force, `.sub` browser/replay + analyze from file (290-930 MHz).
 - **2.4 GHz (nRF24)**: 125-channel RPD spectrum, BLE advertising spam, jammer
   (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH; PA level,
   data rate, dwell, random hop, burst, live hops/s), **ESB raw sniffer** (packet list + hex dump),
   **MouseJack**: promiscuous ESB scan for Microsoft / Logitech dongles + HID text injection.
-- **WiFi**: credentials from `wifi.txt` on SD, SNTP sync, network scan, deauth.
+- **WiFi**: credentials from `wifi.txt` on SD, time sync screen with live progress log
+  (numeric NTP servers + pool.ntp.org, plain-HTTP Date fallback when UDP/123 is filtered),
+  network scan, deauth.
 - **BLE**: device scan, BLE spam.
 - **IR**: learn/save/send (NEC, NECext, Samsung32, SIRC, RC5/RC5X, RC6, RAW), Flipper `.ir`
-  library on SD (`/ext/infrared/`), IR jammer.
+  library on SD (`/ext/infrared/`), IR jammer (active-high blaster LEDs, parked off in idle).
 - **Files**: SD browser with text / hex preview of files (first 1 KB).
 - **System**: menu with vector icons, theme picker, USB log level (off/error/warn/info/debug),
   low-battery warning + auto sleep.
@@ -69,6 +74,8 @@ On the card (as seen on a PC) the folders sit at the root, like Momentum/Flipper
 - `/triadaos/wifi.txt` — `ssid=...` / `password=...` for SNTP time sync and deauth.
 - `/subghz/` — Flipper `.sub` files; `/infrared/` — Flipper `.ir` files.
 - `/firmware/` — firmware images for Momentum Dual Boot (`triadaos_merged.bin`).
+- `/apps/` — Momentum external apps (e.g. `apps/SubGhz/weather_station.fap`);
+  TriadaOS does not touch them and has its own **Read weather station** screen.
 
 ## Controls
 
