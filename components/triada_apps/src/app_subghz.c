@@ -853,7 +853,8 @@ static void sg_rx_add_item(const uint16_t* buf, size_t n, const triada_subghz_an
     const time_t now_s = time(NULL);
     it->epoch = (now_s > 1577836800) ? (uint32_t)now_s : 0;
 
-    const bool is_parsed = !an->inverted && strcmp(an->protocol, "PWM") != 0 &&
+    const bool is_parsed = an->bit_count >= 8u && !an->inverted &&
+                           strcmp(an->protocol, "PWM") != 0 && strcmp(an->protocol, "RAW") != 0 &&
                            strcmp(an->protocol, "Unknown") != 0;
     triada_subghz_signal_init(&it->sig);
     it->sig.frequency = it->freq_hz;
@@ -907,12 +908,65 @@ static bool sg_rx_is_weather(const uint16_t* buf, size_t n) {
     return found;
 }
 
-static void sg_rx_eval_capture(const uint16_t* buf, size_t n) {
+/* Minimum shape of a capture worth listing as RAW (Momentum's "Bin RAW"):
+ * enough edges and mostly plausible OOK pulse widths; rejects empty air and
+ * random receiver garbage. */
+static bool sg_rx_raw_looks_valid(const uint16_t* buf, size_t n) {
+    if(buf == NULL || n < 12u) return false;
+    size_t start = 0;
+    /* Drop the leading idle gap captured before the first edge. */
+    if(n > 1u && buf[0] >= 20000u) start = 1u;
+    size_t considered = 0, good = 0;
+    for(size_t i = start; i < n; i++) {
+        const uint16_t d = buf[i];
+        considered++;
+        if(d >= 80u && d <= 20000u) good++;
+    }
+    if(considered < 10u) return false;
+    return good * 10u >= considered * 6u; /* >= 60% plausible widths */
+}
+
+/* Same burst re-evaluated right after the previous one (e.g. one long press
+ * split by a pause): don't duplicate the RAW row. */
+static bool sg_rx_raw_is_duplicate(const uint16_t* buf, size_t n, uint32_t now_ms) {
+    if(s_rx_item_count <= 0) return false;
+    const sg_rx_item_t* top = &s_rx_items[0];
+    if(!top->is_raw) return false;
+    if((now_ms - s_rx_flash_ms) > 1500u) return false;
+    if(n * 5u < top->raw_count * 4u || n * 4u > top->raw_count * 5u) return false;
+    const size_t m = n < top->raw_count ? n : top->raw_count;
+    if(m < 10u) return false;
+    for(size_t i = 1u; i < 13u && i < m; i++) {
+        const uint32_t a = buf[i], b = top->raw_buf[i];
+        const uint32_t mx = a > b ? a : b;
+        const uint32_t mn = a > b ? b : a;
+        if(mx - mn > mx / 4u + 40u) return false;
+    }
+    return true;
+}
+
+static void sg_rx_eval_capture(const uint16_t* buf, size_t n, uint32_t now_ms) {
     if(n < SG_RX_MIN_PULSES || !s_dev_ready) return;
-    if(sg_rx_is_weather(buf, n)) return;
+    /* 1) Known protocols first (analyzer, both capture parities). */
     triada_subghz_analysis_t an;
-    if(!triada_subghz_analyze(buf, n, 0, &an) || !an.valid) return;
-    if(an.bit_count < 8u) return;
+    bool ok = triada_subghz_analyze(buf, n, 0, &an) && an.valid;
+    if(!ok) ok = triada_subghz_analyze(buf, n, 1, &an) && an.valid;
+    if(ok && an.bit_count >= 8u) {
+        sg_rx_add_item(buf, n, &an);
+        return;
+    }
+    /* 2) Weather-sensor frames belong to the Read weather station screen. */
+    if(sg_rx_is_weather(buf, n)) return;
+    /* 3) Unknown protocol: keep the raw timing list so nothing the receiver
+     *    hears is lost (Momentum "Bin RAW"): replay and save work on it. */
+    if(!sg_rx_raw_looks_valid(buf, n)) return;
+    if(sg_rx_raw_is_duplicate(buf, n, now_ms)) return;
+    memset(&an, 0, sizeof(an));
+    an.valid = true;
+    an.bit_count = 0;
+    an.te_us = 0;
+    an.repeats = 1;
+    snprintf(an.protocol, sizeof(an.protocol), "RAW");
     sg_rx_add_item(buf, n, &an);
 }
 
@@ -937,7 +991,7 @@ static bool sg_rx_poll_capture(uint32_t now_ms) {
     const bool quiet = (s_rx_buf_count >= SG_RX_MIN_PULSES) &&
                        ((now_ms - s_rx_last_data_ms) >= SG_RX_QUIET_MS);
     if(!full && !quiet && !ovf) return false;
-    if(s_rx_buf_count > 0) sg_rx_eval_capture(s_rx_buf, s_rx_buf_count);
+    if(s_rx_buf_count > 0) sg_rx_eval_capture(s_rx_buf, s_rx_buf_count, now_ms);
     s_rx_buf_count = 0;
     s_rx_last_data_ms = now_ms;
     return true;
@@ -1390,8 +1444,14 @@ static void sg_item_enter(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     s_item_act = 0;
     if(s_rx_sel >= 0 && s_rx_sel < s_rx_item_count) {
-        snprintf(s_item_title, sizeof(s_item_title), "%s %ub", s_rx_items[s_rx_sel].protocol,
-                 (unsigned)s_rx_items[s_rx_sel].bits);
+        const sg_rx_item_t* it = &s_rx_items[s_rx_sel];
+        if(it->is_raw) {
+            snprintf(s_item_title, sizeof(s_item_title), "%s %u", it->protocol,
+                     (unsigned)it->raw_count);
+        } else {
+            snprintf(s_item_title, sizeof(s_item_title), "%s %ub", it->protocol,
+                     (unsigned)it->bits);
+        }
     } else {
         snprintf(s_item_title, sizeof(s_item_title), "Signal");
     }
@@ -1464,8 +1524,12 @@ static void sg_item_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         gfx_text(c, x + 12, ty, buf, th->font_title, th->text);
         ty += 26;
     }
-    snprintf(buf, sizeof(buf), "%ub  TE %uus  %.3f MHz", (unsigned)it->bits, (unsigned)it->te_us,
-             (double)it->freq_hz / 1000000.0);
+    if(it->is_raw) {
+        snprintf(buf, sizeof(buf), "%.3f MHz   RAW capture", (double)it->freq_hz / 1000000.0);
+    } else {
+        snprintf(buf, sizeof(buf), "%ub  TE %uus  %.3f MHz", (unsigned)it->bits, (unsigned)it->te_us,
+                 (double)it->freq_hz / 1000000.0);
+    }
     gfx_text_clip(c, x + 12, ty, w - 24, buf, th->font_text, th->dim);
 
     static const char* const labels[SG_ACT_COUNT] = {"Replay", "Save .sub", "Delete"};

@@ -275,7 +275,7 @@ static void tour_wifi(void) {
     open_app(2);
     /* Sync time screen: one network step per tick, live log; stub NTP answers */
     k_ok(); /* Sync time (SNTP) -> WiFi time sync screen */
-    advance(500);
+    advance(1100); /* connect + 800 ms link-settle step + NTP */
     k_ok(); /* SEL close when done -> WiFi menu */
     advance(260);
     /* Edit credentials: keyboard -> type -> next keyboard -> type -> save */

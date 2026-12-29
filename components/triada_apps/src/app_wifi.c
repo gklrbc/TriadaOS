@@ -238,12 +238,14 @@ static TriadaScreen k_wifi_menu = {
 /* Time sync screen: one blocking network step per tick, live log lines      */
 /* ------------------------------------------------------------------------- */
 
-#define WIFI_SYNC_LOG_MAX 9
+#define WIFI_SYNC_LOG_MAX 12
+#define WIFI_SYNC_LOG_LINES 9
 #define WIFI_SYNC_LOG_LEN 66
 #define WIFI_SYNC_NTP_COUNT 4
 #define WIFI_SYNC_HTTP_COUNT 2
 #define SYNC_STEP_CONNECT 0
-#define SYNC_STEP_NTP_FIRST 1
+#define SYNC_STEP_SETTLE 1
+#define SYNC_STEP_NTP_FIRST 2
 #define SYNC_STEP_HTTP_FIRST (SYNC_STEP_NTP_FIRST + WIFI_SYNC_NTP_COUNT)
 #define SYNC_STEP_DONE (SYNC_STEP_HTTP_FIRST + WIFI_SYNC_HTTP_COUNT)
 
@@ -260,6 +262,8 @@ static struct {
     int log_count;
     char log[WIFI_SYNC_LOG_MAX][WIFI_SYNC_LOG_LEN];
     char status[40];
+    bool settle_waiting;
+    uint32_t settle_start;
 } s_sync;
 
 static void sync_log(const char* fmt, ...) {
@@ -287,7 +291,7 @@ static void sync_finish(TriadaUi* ui) {
         if(ui) triada_ui_time_changed(ui);
     } else {
         snprintf(s_sync.status, sizeof(s_sync.status), "Sync failed");
-        sync_log("No time source answered");
+        sync_log("No time source: no internet?");
     }
     if(ui) ui->dirty = true;
 }
@@ -354,7 +358,33 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
         } else {
             sync_log("Connected (no IP info)");
         }
-        snprintf(s_sync.status, sizeof(s_sync.status), "WiFi ok, syncing...");
+        snprintf(s_sync.status, sizeof(s_sync.status), "Checking WiFi link...");
+        s_sync.step = SYNC_STEP_SETTLE;
+        s_sync.settle_waiting = false;
+        return true;
+    }
+
+    if(s_sync.step == SYNC_STEP_SETTLE) {
+        /* Wait ~0.8 s and verify the association survived DHCP: a link that
+         * drops right after connect would otherwise fail every probe with
+         * "wifi not connected". */
+        if(!s_sync.settle_waiting) {
+            s_sync.settle_waiting = true;
+            s_sync.settle_start = now_ms;
+            return true;
+        }
+        if(!triada_wifi_is_connected()) {
+            uint8_t r = triada_wifi_last_disconnect_reason();
+            sync_log("WiFi dropped (r=%u)", (unsigned)r);
+            snprintf(s_sync.status, sizeof(s_sync.status), "WiFi dropped");
+            s_sync.ok = false;
+            s_sync.done = true;
+            s_sync.step = SYNC_STEP_DONE;
+            ui->dirty = true;
+            return true;
+        }
+        if((now_ms - s_sync.settle_start) < 800u) return false;
+        snprintf(s_sync.status, sizeof(s_sync.status), "Syncing time...");
         s_sync.step = SYNC_STEP_NTP_FIRST;
         return true;
     }
@@ -376,7 +406,7 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
             sync_finish(ui);
             return true;
         }
-        sync_log("NTP %s no reply", host);
+        sync_log("NTP %s %.12s", host, triada_wifi_last_net_error());
         s_sync.step++;
         return true;
     }
@@ -397,7 +427,7 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
             sync_finish(ui);
             return true;
         }
-        sync_log("HTTP %s no reply", host);
+        sync_log("HTTP %s %.12s", host, triada_wifi_last_net_error());
         s_sync.step++;
         if(s_sync.step >= SYNC_STEP_DONE) {
             s_sync.ok = false;
@@ -434,12 +464,14 @@ static void wifi_sync_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     }
     gfx_hline(c, x, r.y + 18, TRIADA_SCREEN_W - 2 * x, th->border);
     int ly = r.y + 22;
-    for(int i = 0; i < s_sync.log_count; i++) {
+    int first = s_sync.log_count > WIFI_SYNC_LOG_LINES ? s_sync.log_count - WIFI_SYNC_LOG_LINES : 0;
+    for(int i = first; i < s_sync.log_count; i++) {
         const char* line = s_sync.log[i];
         uint16_t col = th->dim;
         if(strstr(line, " ok") != NULL || strcmp(line, "Clock updated") == 0) col = th->green;
-        else if(strstr(line, "no reply") != NULL || strstr(line, "fail") != NULL ||
-                strstr(line, "Wrong") != NULL || strstr(line, "not found") != NULL)
+        else if(strstr(line, "timeout") != NULL || strstr(line, "err") != NULL ||
+                strstr(line, "fail") != NULL || strstr(line, "Wrong") != NULL ||
+                strstr(line, "not found") != NULL)
             col = th->yellow;
         gfx_text_clip(c, x, ly, TRIADA_SCREEN_W - 2 * x, line, th->font_text, col);
         ly += 12;

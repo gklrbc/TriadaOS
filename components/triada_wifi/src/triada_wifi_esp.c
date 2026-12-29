@@ -41,6 +41,21 @@
 
 #define TAG "triada_wifi"
 
+/* Last probe failure reason, shown on the WiFi time-sync screen. */
+static char s_net_err[40];
+
+static void net_err_set(const char* reason) {
+    snprintf(s_net_err, sizeof(s_net_err), "%s", reason ? reason : "");
+}
+
+static void net_err_errno(const char* what, int err) {
+    snprintf(s_net_err, sizeof(s_net_err), "%s err %d", what, err);
+}
+
+const char* triada_wifi_last_net_error(void) {
+    return s_net_err;
+}
+
 #define LOCK_TIMEOUT_MS 5000
 #define CONNECT_POLL_MS 50
 #define CONNECT_MAX_RETRIES 3
@@ -488,7 +503,9 @@ bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_e
     if (host == NULL || out_epoch == NULL) {
         return false;
     }
+    net_err_set("");
     if (!triada_wifi_is_connected()) {
+        net_err_set("wifi not connected");
         ESP_LOGW(TAG, "NTP %s: wifi not connected", host);
         return false;
     }
@@ -497,11 +514,13 @@ bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_e
     }
     struct sockaddr_in dst;
     if (!net_resolve(host, SNTP_NTP_PORT, SOCK_DGRAM, &dst)) {
+        net_err_set("resolve failed");
         ESP_LOGW(TAG, "NTP %s: cannot resolve", host);
         return false;
     }
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
+        net_err_errno("socket", errno);
         ESP_LOGW(TAG, "NTP %s: socket failed (errno=%d)", host, errno);
         return false;
     }
@@ -513,6 +532,7 @@ bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_e
     triada_wifi_ntp_build_request(pkt);
     int sent = sendto(sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&dst, sizeof(dst));
     if (sent != (int)sizeof(pkt)) {
+        net_err_errno("send", errno);
         ESP_LOGW(TAG, "NTP %s: send failed (%d, errno=%d)", host, sent, errno);
         close(sock);
         return false;
@@ -528,6 +548,7 @@ bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_e
                 break;
             }
         } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            net_err_errno("recv", errno);
             ESP_LOGW(TAG, "NTP %s: recv failed (errno=%d)", host, errno);
             break;
         }
@@ -535,6 +556,9 @@ bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_e
     }
     close(sock);
     if (!ok) {
+        if (s_net_err[0] == '\0') {
+            net_err_set("timeout");
+        }
         ESP_LOGW(TAG, "NTP %s: no valid reply within %lu ms", host, (unsigned long)timeout_ms);
     }
     return ok;
@@ -558,7 +582,9 @@ bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeo
     if (host == NULL || out_epoch == NULL) {
         return false;
     }
+    net_err_set("");
     if (!triada_wifi_is_connected()) {
+        net_err_set("wifi not connected");
         ESP_LOGW(TAG, "HTTP %s: wifi not connected", host);
         return false;
     }
@@ -567,11 +593,13 @@ bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeo
     }
     struct sockaddr_in dst;
     if (!net_resolve(host, port, SOCK_STREAM, &dst)) {
+        net_err_set("resolve failed");
         ESP_LOGW(TAG, "HTTP %s: cannot resolve", host);
         return false;
     }
     int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock < 0) {
+        net_err_errno("socket", errno);
         ESP_LOGW(TAG, "HTTP %s: socket failed (errno=%d)", host, errno);
         return false;
     }
@@ -612,6 +640,7 @@ bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeo
         }
     }
     if (!connected) {
+        net_err_errno("connect", errno);
         ESP_LOGW(TAG, "HTTP %s:%u: connect failed (errno=%d)", host, (unsigned)port, errno);
         close(sock);
         return false;
@@ -639,6 +668,7 @@ bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeo
         break;
     }
     if (off != rl) {
+        net_err_errno("send", errno);
         ESP_LOGW(TAG, "HTTP %s: send failed (errno=%d)", host, errno);
         close(sock);
         return false;
@@ -706,6 +736,9 @@ bool triada_wifi_http_time_query(const char* host, uint16_t port, uint32_t timeo
         }
     }
     if (!ok) {
+        if (s_net_err[0] == '\0') {
+            net_err_set(len > 0 ? "no Date header" : "timeout");
+        }
         ESP_LOGW(TAG, "HTTP %s: no valid Date header within %lu ms", host, (unsigned long)timeout_ms);
     }
     return ok;

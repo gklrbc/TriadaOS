@@ -449,6 +449,7 @@ bool triada_wifi_connect(const char* ssid, const char* pass, uint32_t timeout_ms
 void triada_wifi_disconnect(void) {}
 bool triada_wifi_is_connected(void) { return true; }
 uint8_t triada_wifi_last_disconnect_reason(void) { return 0; }
+const char* triada_wifi_last_net_error(void) { return "timeout"; }
 bool triada_wifi_sntp_sync(uint32_t timeout_ms) { (void)timeout_ms; return true; }
 bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_epoch, uint32_t* out_us) {
     (void)host; (void)timeout_ms;
@@ -639,8 +640,9 @@ size_t triada_subghz_record_poll(triada_subghz_t* dev, uint16_t* out, size_t max
     /* One 8-timing burst every 50 polls (~500 ms at the 10 ms poll cadence):
      * the quiet-gap timeout (420 ms) then finalizes each burst as a signal. */
     if((s_sg_poll_ctr % 50u) != 1u) return 0;
-    size_t n = max < 8 ? max : 8;
-    static const uint16_t pat[8] = {9000, 400, 1200, 400, 400, 1200, 400, 1200};
+    size_t n = max < 16 ? max : 16;
+    static const uint16_t pat[16] = {9000, 400, 1200, 400, 400, 1200, 400, 1200,
+                                     9000, 400, 1200, 400, 400, 1200, 400, 1200};
     for(size_t i = 0; i < n; i++) out[i] = pat[i];
     return n;
 }
@@ -678,6 +680,9 @@ bool triada_subghz_analyze(const uint16_t* d, size_t count, uint8_t fl, triada_s
     (void)d; (void)count; (void)fl;
     if(!out) return false;
     triada_subghz_analysis_init(out);
+    s_call_ctr++;
+    /* Every other capture "is unknown" so the RAW fallback path is exercised. */
+    if((s_call_ctr % 2) == 0) return false;
     out->valid = true; strcpy(out->protocol, "CAME"); out->key = 0xABCDEF; out->bit_count = 24;
     out->te_us = 320; out->repeats = 3; out->sync_ratio = 47; out->inverted = false; out->pulses = 50;
     return true;

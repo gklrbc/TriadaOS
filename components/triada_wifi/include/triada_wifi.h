@@ -231,6 +231,10 @@ bool triada_wifi_set_epoch(int64_t epoch, uint32_t usec);
 /* Human-readable link summary ("ip=... gw=... dns=...") for logs/screens. */
 bool triada_wifi_describe_link(char* out, size_t cap);
 
+/* Short reason of the last failed NTP/HTTP probe ("timeout", "resolve failed",
+ * "send err 113", ...), for the sync screen log. Never NULL ("" initially). */
+const char* triada_wifi_last_net_error(void);
+
 /* ------------------------------------------------------------------ */
 /* Scan                                                                */
 /* ------------------------------------------------------------------ */
