@@ -32,10 +32,12 @@
  * convention used across this component. */
 #define SG_RMT_RESOLUTION_HZ 1000000
 
-/* RX transaction buffer: 128 symbols = up to 256 durations per transaction.
- * triada_subghz_record_poll() should be called every 10-20 ms; at OOK remote
- * speeds (>= 100 us/edge) one buffer then covers ~25 ms of dense traffic. */
-#define SG_RX_SYM_CAP 128
+/* RX transaction buffer: 512 symbols = up to 1024 durations per transaction
+ * (ping-pong copies the 64-block hardware memory into this buffer, so a
+ * whole multi-frame burst is captured without a re-arm gap in the middle).
+ * triada_subghz_record_poll() re-arms only after the transaction ends on a
+ * >20 ms idle or when this buffer is full. */
+#define SG_RX_SYM_CAP 512
 
 /* Receive transaction ends when one level lasts longer than this. The RMT
  * hardware limit at 1 us resolution is 32767 us; 20 ms keeps inter-frame

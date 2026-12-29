@@ -426,18 +426,21 @@ static void test_capture_ring(void) {
     CHECK_EQ_I(triada_subghz_rec_drain(&dev, d, 64), 1u);
     CHECK_EQ_I(d[0], 65535u);
 
-    /* long run splits into 65535 chunks once at least one entry exists
-     * (a leading run saturates instead, see the test above) */
+    /* every run (not only the leading one) saturates at 65535 us, keeping
+     * strict HIGH/LOW alternation by index for the consumers */
     triada_subghz_rec_reset(&dev);
     triada_subghz_rec_feed(&dev, 0u, 100u);
     triada_subghz_rec_feed(&dev, 1u, 200u);
     triada_subghz_rec_feed(&dev, 0u, 130000u);
     triada_subghz_rec_feed(&dev, 1u, 100u);
-    CHECK_EQ_I(triada_subghz_rec_drain(&dev, d, 64), 4u);
+    triada_subghz_rec_feed(&dev, 0u, 300000u);
+    triada_subghz_rec_feed(&dev, 1u, 50u);
+    CHECK_EQ_I(triada_subghz_rec_drain(&dev, d, 64), 5u);
     CHECK_EQ_I(d[0], 100u);
     CHECK_EQ_I(d[1], 200u);
     CHECK_EQ_I(d[2], 65535u);
-    CHECK_EQ_I(d[3], 64465u);
+    CHECK_EQ_I(d[3], 100u);
+    CHECK_EQ_I(d[4], 65535u);
 
     /* drain respects max and continues afterwards; the trailing run stays
      * pending until the next level change */
@@ -1663,6 +1666,96 @@ static void test_protocol_pack(void) {
 
 /* ------------------------------------------------------------------ */
 
+/* Real CC1101 captures contain narrow glitch spikes (50..150 us) in the idle
+ * gaps and between frames. The TE search must cluster HIGH widths instead of
+ * anchoring on the single shortest pulse, and the 2T recognisers must check
+ * the measured long:short ratio (Doitrand-like 1:2.75 codes are not CAME). */
+static void test_protocol_pack_glitches(void) {
+    uint16_t frame[160];
+    t_stream_t st;
+    triada_subghz_analysis_t an;
+    triada_subghz_signal_t sig;
+
+    static const struct {
+        const char* proto;
+        uint32_t key;
+        uint8_t bits;
+    } cases[] = {
+        {"CAME", 0xABCDEFu, 24u},
+        {"Nice FLO", 0x9ABCDEu, 24u},
+        {"GateTX", 0x1A2B3Cu, 24u},
+        {"Linear", 0x2AAu, 10u},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        size_t n = t_build_named(&sig, cases[c].proto, cases[c].key, cases[c].bits, frame, 160u);
+        CHECK(n > 0u);
+
+        /* leading idle + glitch pair + 3 frames */
+        memset(&st, 0, sizeof(st));
+        st.has = true;
+        st.first_level = 0u;
+        st.last_level = 0u;
+        st.d[st.n++] = 65535u; /* idle LOW */
+        st.d[st.n++] = 65u;    /* glitch HIGH */
+        st.d[st.n++] = 70u;    /* glitch LOW */
+        for (int r = 0; r < 3; r++) {
+            t_stream_append(&st, frame, n);
+        }
+        triada_subghz_analysis_init(&an);
+        CHECK(triada_subghz_analyze(st.d, st.n, st.first_level, &an));
+        CHECK(strcmp(an.protocol, cases[c].proto) == 0);
+        CHECK_EQ_I(an.key, cases[c].key);
+        CHECK_EQ_I(an.bit_count, cases[c].bits);
+        CHECK_EQ_I(an.repeats, 3u);
+
+        /* glitch between frame 0 and frame 1 (inside the inter-frame gap) */
+        memset(&st, 0, sizeof(st));
+        st.has = true;
+        st.first_level = 0u;
+        st.last_level = 0u;
+        st.d[st.n++] = 40000u; /* idle LOW */
+        t_stream_append(&st, frame, n);
+        {
+            uint8_t lvl = (uint8_t)(st.last_level ^ 1u);
+            st.d[st.n++] = 60u; /* spike on the alternate level */
+            st.last_level = lvl;
+            lvl ^= 1u;
+            st.d[st.n++] = 60u; /* return to the original level */
+            st.last_level = lvl;
+        }
+        t_stream_append(&st, frame, n);
+        triada_subghz_analysis_init(&an);
+        CHECK(triada_subghz_analyze(st.d, st.n, st.first_level, &an));
+        CHECK(strcmp(an.protocol, cases[c].proto) == 0);
+        CHECK_EQ_I(an.key, cases[c].key);
+        CHECK_EQ_I(an.repeats, 2u);
+    }
+
+    /* 1:2.75 code (400/1100) with a CAME-shaped header: must not be labelled
+     * as one of the 1:2 static protocols just because a mid TE fits both
+     * bands. */
+    {
+        memset(&st, 0, sizeof(st));
+        st.has = true;
+        st.first_level = 0u;
+        st.last_level = 1u;
+        st.d[st.n++] = 30000u; /* header LOW */
+        st.d[st.n++] = 400u;   /* start HIGH */
+        for (int i = 0; i < 24; i++) {
+            st.d[st.n++] = 400u;  /* LOW short (bit 0) */
+            st.d[st.n++] = 1100u; /* HIGH long  (bit 0) */
+        }
+        st.last_level = 1u;
+        st.d[st.n++] = 30000u; /* trailing gap LOW */
+        triada_subghz_analysis_init(&an);
+        bool ok = triada_subghz_analyze(st.d, st.n, st.first_level, &an);
+        if (ok) {
+            CHECK(strcmp(an.protocol, "CAME") != 0 && strcmp(an.protocol, "Nice FLO") != 0 &&
+                  strcmp(an.protocol, "GateTX") != 0);
+        }
+    }
+}
+
 int main(void) {
     test_probe_version();
     test_freq_math();
@@ -1681,6 +1774,7 @@ int main(void) {
     test_analyze_garbage();
     test_brute_engine();
     test_protocol_pack();
+    test_protocol_pack_glitches();
 
     printf("triada_subghz core tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

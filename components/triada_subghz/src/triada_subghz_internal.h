@@ -34,3 +34,9 @@ bool sg_proto_bits_ok(sg_proto_id_t id, uint8_t bits);
  * triada_subghz_analyze() when the Princeton/PWM family did not match. */
 bool sg_proto_analyze(const uint16_t* durations_us, size_t count, uint8_t first_level,
                       triada_subghz_analysis_t* out);
+
+/* Robust base-pulse (TE) candidates: clusters HIGH pulse widths (a few narrow
+ * glitch spikes no longer poison the estimate) and derives c, c/2, c/3 from
+ * the most populated clusters. Returns the number of candidates written. */
+size_t sg_anz_te_candidates(const uint16_t* d, size_t count, uint8_t fl, uint32_t* out,
+                            size_t max);

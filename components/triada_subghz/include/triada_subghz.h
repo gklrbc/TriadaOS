@@ -307,7 +307,9 @@ size_t triada_subghz_replay_plan(const uint16_t* durations_us, size_t count,
 typedef struct {
     bool valid;          /* at least a plausible frame was decoded */
     char protocol[16];   /* protocol name, "PWM" or "Unknown" */
-    uint32_t key;        /* decoded bits, MSB-first, in low bit_count bits */
+    uint32_t key;        /* decoded bits, MSB-first, low 32 bits (compat) */
+    uint64_t key64;      /* full decoded key (up to 64 bits, MSB-first) */
+    bool key_wide;       /* true when key64 carries more than 32 bits */
     uint8_t bit_count;   /* decoded bits (e.g. 24 for Princeton) */
     uint16_t te_us;      /* estimated base pulse width, us */
     uint8_t repeats;     /* detected frame repeats (>= 1) */
@@ -336,6 +338,12 @@ void triada_subghz_analysis_init(triada_subghz_analysis_t* out);
  * out->valid. Never reads out of bounds; NULL/empty input fails cleanly. */
 bool triada_subghz_analyze(const uint16_t* durations_us, size_t count, uint8_t first_level,
                            triada_subghz_analysis_t* out);
+
+/* True when the protocol name is one of the built-in static key protocols
+ * with a frame builder / .sub serializer / replay support (Princeton, CAME,
+ * Nice FLO, GateTX, Linear). Other decoded protocols can be listed, sent and
+ * saved only as raw captures. Case-insensitive; NULL/unknown -> false. */
+bool triada_subghz_protocol_static(const char* name);
 
 /* ------------------------------------------------------------------ */
 /* PWM frame builder + key brute force                                  */

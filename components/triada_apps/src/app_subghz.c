@@ -719,9 +719,9 @@ static TriadaScreen* sg_ms_screen(void) {
 /* ------------------------------------------------------------------------- */
 
 #define SG_RX_HISTORY_MAX 8
-#define SG_RX_CAPTURE_MAX 768
+#define SG_RX_CAPTURE_MAX 1024
 #define SG_RX_POLL_MS 10u
-#define SG_RX_QUIET_MS 420u
+#define SG_RX_QUIET_MS 250u
 #define SG_RX_MIN_PULSES 8u
 #define SG_RX_FREQ_MIN_HZ 290000000u
 #define SG_RX_FREQ_MAX_HZ 930000000u
@@ -731,12 +731,13 @@ static TriadaScreen* sg_ms_screen(void) {
 typedef struct {
     bool used;
     char protocol[16];
-    uint32_t key;
+    uint64_t key;
     uint8_t bits;
     uint16_t te_us;
     uint8_t repeats;
     bool inverted;
-    bool is_raw; /* true: replay/save as RAW timings */
+    bool is_raw;  /* true: replay/save as RAW timings */
+    bool has_key; /* true: protocol + key decoded (even when replayed as RAW) */
     uint32_t freq_hz;
     uint32_t epoch;
     triada_subghz_signal_t sig; /* .raw_data borrows raw_buf[] for raw items */
@@ -975,6 +976,15 @@ static void sg_save_prompt(TriadaUi* ui, triada_subghz_signal_t* sig, const char
 
 /* ---- signal capture -> history ---- */
 
+/* Format a decoded key as 0x... with just enough hex digits for bit_count
+ * (up to 64 bits). Shared by the receiver list, item card and analyzer. */
+static void sg_fmt_key(char* out, size_t cap, uint64_t key, uint8_t bits) {
+    int width = ((int)bits + 3) / 4;
+    if(width < 1) width = 1;
+    if(width > 16) width = 16;
+    snprintf(out, cap, "0x%0*llX", width, (unsigned long long)key);
+}
+
 static void sg_rx_add_item(const uint16_t* buf, size_t n, const triada_subghz_analysis_t* an) {
     if(s_rx_item_count >= SG_RX_HISTORY_MAX) {
         memset(&s_rx_items[SG_RX_HISTORY_MAX - 1], 0, sizeof(s_rx_items[0]));
@@ -987,25 +997,28 @@ static void sg_rx_add_item(const uint16_t* buf, size_t n, const triada_subghz_an
     memset(it, 0, sizeof(*it));
     it->used = true;
     snprintf(it->protocol, sizeof(it->protocol), "%s", an->protocol);
-    it->key = an->key;
+    it->key = an->key_wide ? an->key64 : (uint64_t)an->key;
     it->bits = an->bit_count;
     it->te_us = an->te_us;
     it->repeats = an->repeats ? an->repeats : 1u;
     it->inverted = an->inverted;
+    it->has_key = an->valid && an->protocol[0] != '\0' && strcmp(an->protocol, "RAW") != 0;
     it->freq_hz = s_rx_freq_hz ? s_rx_freq_hz : sg_rx_frequency();
     const time_t now_s = time(NULL);
     it->epoch = (now_s > 1577836800) ? (uint32_t)now_s : 0;
 
+    /* Only protocols with a built-in frame builder / .sub serializer keep
+     * the parsed key; every other decoded protocol (Holtek, Somfy, ...) is
+     * stored as a raw capture so Send and Save .sub still work. */
     const bool is_parsed = an->bit_count >= 8u && !an->inverted &&
-                           strcmp(an->protocol, "PWM") != 0 && strcmp(an->protocol, "RAW") != 0 &&
-                           strcmp(an->protocol, "Unknown") != 0;
+                           triada_subghz_protocol_static(an->protocol);
     triada_subghz_signal_init(&it->sig);
     it->sig.frequency = it->freq_hz;
     it->sig.preset = s_rx_preset;
     if(is_parsed) {
         it->is_raw = false;
         snprintf(it->sig.protocol, sizeof(it->sig.protocol), "%s", an->protocol);
-        it->sig.key = an->key;
+        it->sig.key = (uint32_t)(it->key & 0xFFFFFFFFu);
         it->sig.bit = an->bit_count;
         it->sig.te = an->te_us;
     } else {
@@ -1023,8 +1036,8 @@ static void sg_rx_add_item(const uint16_t* buf, size_t n, const triada_subghz_an
     s_rx_top = 0;
     s_rx_flash_ms = triada_board_millis();
     sg_rx_fix_raw_ptrs();
-    ESP_LOGI("SubGhzApp", "rx: %s %ub key=0x%lX te=%u x%u @%lu Hz%s", it->protocol,
-             (unsigned)it->bits, (unsigned long)it->key, (unsigned)it->te_us,
+    ESP_LOGI("SubGhzApp", "rx: %s %ub key=0x%llX te=%u x%u @%lu Hz%s", it->protocol,
+             (unsigned)it->bits, (unsigned long long)it->key, (unsigned)it->te_us,
              (unsigned)it->repeats, (unsigned long)it->freq_hz, it->is_raw ? " (raw)" : "");
 }
 
@@ -1132,7 +1145,10 @@ static bool sg_rx_poll_capture(uint32_t now_ms) {
      * evaluated (history may have a new entry). */
     if(!s_rx_recording) return false;
     bool ovf = false;
-    size_t room = SG_RX_CAPTURE_MAX - s_rx_buf_count;
+    /* Keep one slot free for the pending trailing LOW run (see below). */
+    size_t room = (s_rx_buf_count < (SG_RX_CAPTURE_MAX - 1u))
+                      ? (SG_RX_CAPTURE_MAX - 1u - s_rx_buf_count)
+                      : 0u;
     if(room > 0) {
         size_t n = triada_subghz_record_poll(&s_dev, s_rx_buf + s_rx_buf_count, room, &ovf);
         if(n > 0) {
@@ -1144,11 +1160,30 @@ static bool sg_rx_poll_capture(uint32_t now_ms) {
         (void)triada_subghz_record_poll(&s_dev, junk, sizeof(junk) / sizeof(junk[0]), &ovf);
         ovf = true;
     }
-    const bool full = (s_rx_buf_count >= SG_RX_CAPTURE_MAX);
+    /* Sample RSSI on every 10 ms capture poll so short bursts update the
+     * peak reliably (the 100 ms UI poll alone can miss them and the Bin RAW
+     * gate then rejects real signals). */
+    int8_t pk_dbm = -120;
+    if(triada_subghz_read_rssi(&s_dev, &pk_dbm) && pk_dbm > s_rx_peak_dbm) {
+        s_rx_peak_dbm = pk_dbm;
+    }
+    const bool full = (s_rx_buf_count >= (SG_RX_CAPTURE_MAX - 1u));
     const bool quiet = (s_rx_buf_count >= SG_RX_MIN_PULSES) &&
                        ((now_ms - s_rx_last_data_ms) >= SG_RX_QUIET_MS);
     if(!full && !quiet && !ovf) return false;
-    if(s_rx_buf_count > 0) sg_rx_eval_capture(s_rx_buf, s_rx_buf_count, now_ms);
+    if(s_rx_buf_count > 0) {
+        /* rec_feed() pushes the previous run only when the level changes, so
+         * the ring ends on the last HIGH pulse and the trailing LOW gap is
+         * still pending in rec_run_us. Append it so gap-terminated frames
+         * (Holtek, Marantec, ...) finalize exactly like on the air. */
+        size_t n = s_rx_buf_count;
+        if(s_dev.rec_run_active && s_dev.rec_run_level == 0u && s_dev.rec_run_us > 0u &&
+           n < SG_RX_CAPTURE_MAX) {
+            const uint32_t gap = (s_dev.rec_run_us > 65535u) ? 65535u : s_dev.rec_run_us;
+            s_rx_buf[n++] = (uint16_t)gap;
+        }
+        sg_rx_eval_capture(s_rx_buf, n, now_ms);
+    }
     s_rx_buf_count = 0;
     s_rx_last_data_ms = now_ms;
     s_rx_peak_dbm = -127;
@@ -1519,7 +1554,7 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         gfx_fill_rect(c, 15, y + th->row_h / 2 - 2, 5, 5, dotc);
 
         char left[32], right[24];
-        if(it->is_raw) {
+        if(!it->has_key) {
             snprintf(left, sizeof(left), "%s %u", it->protocol, (unsigned)it->raw_count);
             snprintf(right, sizeof(right), "raw");
         } else {
@@ -1528,10 +1563,7 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
                          (unsigned)it->repeats);
             else
                 snprintf(left, sizeof(left), "%s %ub", it->protocol, (unsigned)it->bits);
-            int width = (it->bits + 3) / 4;
-            if(width < 1) width = 1;
-            if(width > 8) width = 8;
-            snprintf(right, sizeof(right), "0x%0*lX", width, (unsigned long)it->key);
+            sg_fmt_key(right, sizeof(right), it->key, it->bits);
         }
         const int rw = gfx_text_width(right, th->font_text);
         gfx_text(c, TRIADA_SCREEN_W - 18 - rw, y + 1, right, th->font_text, sel ? th->text : th->dim);
@@ -1581,12 +1613,12 @@ static void sg_item_enter(TriadaScreen* scr, TriadaUi* ui) {
     s_item_act = 0;
     if(s_rx_sel >= 0 && s_rx_sel < s_rx_item_count) {
         const sg_rx_item_t* it = &s_rx_items[s_rx_sel];
-        if(it->is_raw) {
-            snprintf(s_item_title, sizeof(s_item_title), "%s %u", it->protocol,
-                     (unsigned)it->raw_count);
-        } else {
+        if(it->has_key) {
             snprintf(s_item_title, sizeof(s_item_title), "%s %ub", it->protocol,
                      (unsigned)it->bits);
+        } else {
+            snprintf(s_item_title, sizeof(s_item_title), "%s %u", it->protocol,
+                     (unsigned)it->raw_count);
         }
     } else {
         snprintf(s_item_title, sizeof(s_item_title), "Signal");
@@ -1637,7 +1669,7 @@ static void sg_item_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     if(s_rx_sel < 0 || s_rx_sel >= s_rx_item_count) return;
     const sg_rx_item_t* it = &s_rx_items[s_rx_sel];
     const int x = 8, y = r.y + 2, w = TRIADA_SCREEN_W - 16;
-    const int card_h = it->is_raw ? 64 : 78;
+    const int card_h = it->has_key ? 78 : 64;
     gfx_fill_round_rect(c, x, y, w, card_h, th->radius, th->surface);
     gfx_round_frame(c, x, y, w, card_h, th->radius, th->border);
 
@@ -1648,19 +1680,16 @@ static void sg_item_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     gfx_text(c, x + w - 12 - gfx_text_width(buf, th->font_text), y + 5, buf, th->font_text, th->dim);
 
     int ty = y + 23;
-    if(it->is_raw) {
+    if(!it->has_key) {
         snprintf(buf, sizeof(buf), "RAW  %u pulses", (unsigned)it->raw_count);
         gfx_text(c, x + 12, ty, buf, th->font_title, th->text);
         ty += 24;
     } else {
-        int width = (it->bits + 3) / 4;
-        if(width < 1) width = 1;
-        if(width > 8) width = 8;
-        snprintf(buf, sizeof(buf), "0x%0*lX", width, (unsigned long)it->key);
+        sg_fmt_key(buf, sizeof(buf), it->key, it->bits);
         gfx_text(c, x + 12, ty, buf, th->font_title, th->text);
         ty += 26;
     }
-    if(it->is_raw) {
+    if(!it->has_key) {
         snprintf(buf, sizeof(buf), "%.3f MHz   RAW capture", (double)it->freq_hz / 1000000.0);
     } else {
         snprintf(buf, sizeof(buf), "%ub  TE %uus  %.3f MHz", (unsigned)it->bits, (unsigned)it->te_us,
@@ -2927,9 +2956,8 @@ static void sg_analyzer_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         gfx_text(c, kx, ty, "Bits", th->font_text, th->dim);
         gfx_text(c, vx, ty, buf, th->font_text, th->text);
         ty += 17;
-        int width = (s_an.bit_count + 3) / 4;
-        if(width < 1) width = 1;
-        snprintf(buf, sizeof(buf), "0x%0*lX", width, (unsigned long)s_an.key);
+        sg_fmt_key(buf, sizeof(buf), s_an.key_wide ? s_an.key64 : (uint64_t)s_an.key,
+                   s_an.bit_count);
         gfx_text(c, kx, ty, "Key", th->font_text, th->dim);
         gfx_text(c, vx, ty, buf, th->font_text, th->text);
         ty += 17;

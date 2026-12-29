@@ -16,7 +16,11 @@ press Reset while holding UP.
   SD info, heap/PSRAM, self-test.
 - **Sub-GHz (CC1101)** - Momentum mechanics ported to the 320x170 UI:
   - **Read**: live receiver (frequency / modulation / RSSI strip, history of decoded signals:
-    Princeton, CAME 12/24, Nice FLO, GateTX, Linear, generic PWM, optional **Bin RAW**),
+    Princeton, CAME 12/24, Nice FLO, GateTX, Linear, generic PWM, plus Momentum protocol decoders
+    Holtek, Holtek_HT12X, MegaCode, Mastercode, CAME Atomo, CAME TWEE, Faac SLH, Alutech AT-4N,
+    Marantec, Marantec24, Hormann HSM, Cham_Code, LinearDelta3, Intertechno_V3, Doitrand,
+    Hay21, X10, GangQi, Beninca ARC, Somfy Telis, Somfy Keytis, Nice FloR-S, Elplast; optional
+    **Bin RAW**),
     signal info card with **Send / Save .sub / Delete**, **Config**: Frequency (8 presets +
     custom MHz), Modulation (AM650/AM270), **Hopping** (OFF or stay threshold -90..-40 dBm over
     Momentum's hopper list), **Bin RAW** (OFF by default; Momentum's validator + adaptive RSSI

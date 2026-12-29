@@ -681,6 +681,12 @@ bool triada_subghz_analyze(const uint16_t* d, size_t count, uint8_t fl, triada_s
     out->te_us = 320; out->repeats = 3; out->sync_ratio = 47; out->inverted = false; out->pulses = 50;
     return true;
 }
+bool triada_subghz_protocol_static(const char* name) {
+    if(name == NULL) return false;
+    return strcmp(name, "Princeton") == 0 || strcmp(name, "CAME") == 0 ||
+           strcmp(name, "Nice FLO") == 0 || strcmp(name, "GateTX") == 0 ||
+           strcmp(name, "Linear") == 0;
+}
 bool triada_subghz_brute_start(triada_subghz_t* dev, const triada_subghz_brute_cfg_t* cfg) { (void)dev; (void)cfg; s_call_ctr = 0; return true; }
 bool triada_subghz_brute_step(triada_subghz_t* dev) { (void)dev; s_call_ctr++; return s_call_ctr < 50; }
 void triada_subghz_brute_stop(triada_subghz_t* dev) { (void)dev; }

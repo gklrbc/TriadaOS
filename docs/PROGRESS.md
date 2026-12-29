@@ -1,4 +1,4 @@
-# TriadaOS — журнал работ
+﻿# TriadaOS — журнал работ
 
 ## 2026-12-28
 
@@ -230,3 +230,41 @@
   `triada_wifi` 189, `triada_ir`, `triada_nrf24` 557+689, `triada_ble` 146, `host_smoke`
   (ASan, тур subghz 125 шагов + 60 000 случайных шагов) — PASS. Прошивка: `triadaos.bin`
   0x12d640 (~1.24 МБ).
+
+### Шестой раунд (29.12): паритет Sub-GHz Read с Momentum
+- **Захват Read**: в кольцо захвата теперь доклеивается «висящий» хвостовой LOW-интервал (последний
+  HIGH не завершался сменой уровня, и кадры, закрывающиеся по паузе — Holtek, Marantec, Marantec24,
+  Hormann HSM, Cham_Code, Atomo/TWEE, FAAC/Alutech и др. — раньше не доходили до декодера)
+  (`sg_rx_poll_capture`, резерв одного слота `SG_RX_CAPTURE_MAX-1`). Буфер захвата 1024 импульса,
+  тишина 250 мс, RSSI опрашивается каждые 10 мс (пик для Bin RAW), длинные серии больше не
+  разбиваются (насыщение 65535 без сдвига чётности HIGH/LOW), символы RMT до 512.
+- **Оценка TE в анализаторе**: кандидаты TE строятся кластеризацией HIGH-импульсов (24 кластера,
+  слияние кластеров в пределах 1.4×, производные c, c/2, c/3, сортировка по возрастанию) —
+  одиночные глитч-спайки 60..150 мкс больше не ломают `min()`, из-за которого реальные CAME,
+  Nice FLO, GateTX, Linear и Princeton с шумом не распознавались. Для 2T-протоколов добавлена
+  проверка измеренного отношения long:short ≈ 2 (коды 1:2.75 вроде Doitrand не подменяются
+  Nice FLO/CAME). Проверено на реальных захватах Momentum (`*_raw.sub`): CAME, Nice FLO, GateTX,
+  Linear, Princeton, Doitrand, Holtek, Holtek_HT12X, MegaCode, Mastercode, CAME Atomo, CAME TWEE,
+  Faac SLH, Alutech AT-4N, Marantec, Marantec24, Hormann HSM, LinearDelta3, Intertechno_V3,
+  Hay21, GangQi, Somfy Telis, Somfy Keytis, Nice FloR-S — все распознаются (и на полном
+  захвате, и на обрезанном до 1024).
+- **Пакет расширенных декодеров** (портированы `feed()`-автоматы Momentum, чистый C11, без
+  зависимостей; `components/triada_subghz/src/triada_proto_gN.c`, координатор `triada_proto_extra.c`,
+  включается в `triada_subghz_analyze` после встроенных 5 статических и до generic PWM):
+  - g1: Holtek, Holtek_HT12X, MegaCode, Mastercode
+  - g2: CAME Atomo, CAME TWEE, Faac SLH, Alutech AT-4N
+  - g3: Marantec, Marantec24, Hormann HSM, Cham_Code
+  - g4: LinearDelta3, Intertechno_V3, Doitrand, Elplast
+  - g5: Hay21, X10, GangQi, Beninca ARC (128 бит, key — первая половина)
+  - g6: Somfy Telis, Somfy Keytis (80 бит, key — 56 бит данных), Nice FloR-S
+  Ключи до 64 бит (`key64`/`key_wide` в `triada_subghz_analysis_t`), `bit_count`, `te_us`,
+  `repeats` (число одинаковых полных кадров), `sync_ratio`.
+- **Read / карточка**: расширенные декоды показываются с именем протокола, ключом, битами, TE и
+  повторами (`has_key`), но отправляются/сохраняются как RAW-захват (встроенный `.sub`-сериализатор
+  по-прежнему только для 5 статических протоколов, `triada_subghz_protocol_static`).
+- Тесты: g1 96, g2 8150, g3 101, g4 224, g5 112, g6 119, `triada_subghz` 969 (включая
+  глитч-спайки и отказ 1:2.75), `triada_binraw` 32, `triada_rawrec` 146, `triada_weather` 625,
+  `host_smoke` ASan PASS (тур subghz 125 шагов + 60 000 случайных шагов). Прошивка:
+  `triadaos.bin` 0x1310c0 (~1.19 МБ), merged `triadaos_merged.bin` 1 380 544 Б,
+  SHA-256 `1F61C005FC1C89942AA233B75B874805607A0F3CFFA3631883D57D5C18FD9531` (лежит на SD:
+  `F:\firmware\triadaos_merged.bin`).

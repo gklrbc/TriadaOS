@@ -80,6 +80,10 @@ const char* sg_proto_name(sg_proto_id_t id) {
     return k_proto[id].name;
 }
 
+bool triada_subghz_protocol_static(const char* name) {
+    return sg_proto_by_name(name) != SG_PROTO_UNKNOWN;
+}
+
 uint16_t sg_proto_default_te(sg_proto_id_t id) {
     if (id < 0 || id >= SG_PROTO_COUNT) {
         return 0;
@@ -249,17 +253,133 @@ static uint8_t sg_anz_level(uint8_t first_level, size_t i) {
     return (uint8_t)((first_level ^ (i & 1u)) & 1u);
 }
 
-static uint16_t sg_anz_median(uint16_t* a, size_t n) {
-    for (size_t i = 1; i < n; i++) {
-        uint16_t v = a[i];
+/* Robust TE candidates: cluster the HIGH pulse widths instead of anchoring on
+ * the single shortest pulse. Real CC1101 captures often contain a few narrow
+ * glitch spikes (50..150 us) that are much shorter than any real pulse; a
+ * plain min() anchor then discards every genuine pulse and the analyzer
+ * silently misses the signal. Each cluster center (ranked by population)
+ * contributes c, c/2 and c/3 so protocols whose HIGH side only carries long
+ * pulses (all-zero/all-one keys) still get their base TE. */
+#define SG_ANZ_TE_CLUSTERS 24u
+#define SG_ANZ_TE_MAX_OUT 16u
+
+size_t sg_anz_te_candidates(const uint16_t* d, size_t count, uint8_t fl, uint32_t* out,
+                            size_t max) {
+    if (d == NULL || out == NULL || max == 0u) {
+        return 0u;
+    }
+    if (max > SG_ANZ_TE_MAX_OUT) {
+        max = SG_ANZ_TE_MAX_OUT;
+    }
+    struct {
+        uint32_t sum;
+        uint32_t cnt;
+        uint32_t center;
+    } cl[SG_ANZ_TE_CLUSTERS];
+    memset(cl, 0, sizeof(cl));
+    size_t ncl = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (sg_anz_level(fl, i) != 1u) {
+            continue;
+        }
+        const uint32_t v = d[i];
+        if (v < 40u || v > 4500u) {
+            continue;
+        }
+        size_t best = ncl;
+        uint32_t bestd = 0xFFFFFFFFu;
+        for (size_t k = 0; k < ncl; k++) {
+            const uint32_t c = cl[k].center;
+            const uint32_t dd = (v > c) ? v - c : c - v;
+            if (dd * 8u <= c && dd < bestd) {
+                best = k;
+                bestd = dd;
+            }
+        }
+        if (best < ncl) {
+            cl[best].sum += v;
+            cl[best].cnt++;
+            cl[best].center = cl[best].sum / cl[best].cnt;
+        } else if (ncl < SG_ANZ_TE_CLUSTERS) {
+            cl[ncl].sum = v;
+            cl[ncl].cnt = 1u;
+            cl[ncl].center = v;
+            ncl++;
+        }
+    }
+    if (ncl == 0u) {
+        return 0u;
+    }
+    /* Jittered pulses of one width can land in adjacent clusters. Merge any
+     * two clusters whose centers are within 1.4x (well below the 2x / 3x
+     * pulse ratios of the protocols) until stable. */
+    bool merged = true;
+    while (merged && ncl > 1u) {
+        merged = false;
+        for (size_t i = 0; i < ncl && !merged; i++) {
+            for (size_t j = i + 1u; j < ncl; j++) {
+                const uint32_t a = cl[i].center, b = cl[j].center;
+                const uint32_t lo = (a < b) ? a : b;
+                const uint32_t hi = (a < b) ? b : a;
+                if ((uint64_t)hi * 10u <= (uint64_t)lo * 14u) {
+                    cl[i].sum += cl[j].sum;
+                    cl[i].cnt += cl[j].cnt;
+                    cl[i].center = cl[i].sum / cl[i].cnt;
+                    cl[j] = cl[ncl - 1u];
+                    ncl--;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < ncl; i++) {
+        size_t b = i;
+        for (size_t j = i + 1u; j < ncl; j++) {
+            if (cl[j].cnt > cl[b].cnt) {
+                b = j;
+            }
+        }
+        if (b != i) {
+            const uint32_t s = cl[i].sum, c = cl[i].cnt, ce = cl[i].center;
+            cl[i] = cl[b];
+            cl[b].sum = s;
+            cl[b].cnt = c;
+            cl[b].center = ce;
+        }
+    }
+    uint32_t tmp[48];
+    size_t nt = 0;
+    for (size_t k = 0; k < ncl && k < 12u; k++) {
+        const uint32_t c = cl[k].center;
+        for (uint32_t div = 1u; div <= 3u; div++) {
+            const uint32_t v = c / div;
+            if (v >= 60u && v <= 1500u && nt < (sizeof(tmp) / sizeof(tmp[0]))) {
+                tmp[nt++] = v;
+            }
+        }
+    }
+    /* Ascending order: the base width (shortest pulses) is tried first. A
+     * candidate derived from the long-pulse cluster (c/2, c/3) must never
+     * preempt the genuine short-pulse width. */
+    for (size_t i = 1; i < nt; i++) {
+        const uint32_t v = tmp[i];
         size_t j = i;
-        while (j > 0u && a[j - 1u] > v) {
-            a[j] = a[j - 1u];
+        while (j > 0u && tmp[j - 1u] > v) {
+            tmp[j] = tmp[j - 1u];
             j--;
         }
-        a[j] = v;
+        tmp[j] = v;
     }
-    return a[n / 2u];
+    size_t n = 0;
+    for (size_t i = 0; i < nt && n < max; i++) {
+        const uint32_t v = tmp[i];
+        if (n > 0u && v * 10u <= out[n - 1u] * 11u) {
+            continue; /* within +10% of the previous candidate */
+        }
+        out[n++] = v;
+    }
+    return n;
 }
 
 static bool sg_anz_in_10ths(uint32_t v, uint32_t te, uint32_t lo10, uint32_t hi10) {
@@ -299,6 +419,8 @@ static bool sg_anz_try_2t(const uint16_t* d, size_t count, uint8_t fl, uint32_t 
         uint8_t nbits = 0;
         bool ok = true;
         size_t p = i + 2u;
+        uint32_t sum_s = 0, sum_l = 0;
+        uint32_t cnt_s = 0, cnt_l = 0;
         while (p < count) {
             if ((uint32_t)d[p] >= 10u * te) {
                 break; /* next frame's header or an idle gap */
@@ -317,8 +439,16 @@ static bool sg_anz_try_2t(const uint16_t* d, size_t count, uint8_t fl, uint32_t 
             uint8_t bit;
             if (lo_l && hi_s) {
                 bit = 1u;
+                sum_l += lo;
+                cnt_l++;
+                sum_s += hi;
+                cnt_s++;
             } else if (lo_s && hi_l) {
                 bit = 0u;
+                sum_s += lo;
+                cnt_s++;
+                sum_l += hi;
+                cnt_l++;
             } else {
                 ok = (nbits >= 12u); /* junk after a complete-looking frame */
                 break;
@@ -335,6 +465,22 @@ static bool sg_anz_try_2t(const uint16_t* d, size_t count, uint8_t fl, uint32_t 
         if (!ok || nbits < 12u) {
             i++;
             continue;
+        }
+        /* Every static 2T protocol here is strictly 1T/2T (CAME 320/640,
+         * Nice FLO 700/1400, GateTX 350/700). An intermediate TE candidate
+         * can make a 1:2.75 code (e.g. Doitrand 400/1100) fit the wide
+         * short/long bands; the measured long:short ratio must stay ~2. */
+        if (cnt_s < 4u || cnt_l < 4u) {
+            i++;
+            continue;
+        }
+        {
+            const uint32_t avg_s = sum_s / cnt_s;
+            const uint32_t avg_l = sum_l / cnt_l;
+            if (avg_l * 10u < avg_s * 16u || avg_l * 10u > avg_s * 25u) {
+                i++;
+                continue;
+            }
         }
 
         /* TE range + start-bit width + bit count identify the protocol; the
@@ -381,9 +527,11 @@ static bool sg_anz_try_2t(const uint16_t* d, size_t count, uint8_t fl, uint32_t 
         return false;
     }
     out->valid = true;
+    out->key_wide = false;
     strncpy(out->protocol, proto0, sizeof(out->protocol) - 1u);
     out->protocol[sizeof(out->protocol) - 1u] = '\0';
     out->key = key0;
+    out->key64 = key0;
     out->bit_count = bits0;
     out->te_us = (uint16_t)te;
     out->repeats = rep;
@@ -523,8 +671,10 @@ static bool sg_anz_try_linear(const uint16_t* d, size_t count, uint8_t fl, uint3
         return false;
     }
     out->valid = true;
+    out->key_wide = false;
     strcpy(out->protocol, "Linear");
     out->key = key0;
+    out->key64 = key0;
     out->bit_count = 10u;
     out->te_us = (uint16_t)te;
     out->repeats = rep;
@@ -541,71 +691,8 @@ bool sg_proto_analyze(const uint16_t* d, size_t count, uint8_t fl, triada_subghz
     if (d == NULL || count < 20u || out == NULL) {
         return false;
     }
-    uint32_t min_high = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (sg_anz_level(fl, i) == 1u && d[i] > 0u && (min_high == 0u || d[i] < min_high)) {
-            min_high = d[i];
-        }
-    }
-    if (min_high == 0u) {
-        return false;
-    }
-    uint16_t small[128];
-    uint16_t big[128];
-    size_t ns = 0;
-    size_t nb = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (sg_anz_level(fl, i) != 1u || d[i] == 0u) {
-            continue;
-        }
-        uint32_t v = d[i];
-        if (v * 2u <= min_high * 3u) {
-            if (ns < 128u) {
-                small[ns++] = d[i];
-            }
-        } else if (v <= min_high * 4u) {
-            if (nb < 128u) {
-                big[nb++] = d[i];
-            }
-        }
-    }
-    uint32_t cands[10];
-    size_t nc = 0;
-    cands[nc++] = min_high;
-    cands[nc++] = (min_high + 1u) / 2u;
-    cands[nc++] = (min_high + 2u) / 3u;
-    if (ns > 0u) {
-        uint32_t med = sg_anz_median(small, ns);
-        cands[nc++] = med;
-        cands[nc++] = (med + 1u) / 2u;
-        cands[nc++] = (med + 2u) / 3u;
-    }
-    if (nb > 0u) {
-        uint32_t med = sg_anz_median(big, nb);
-        cands[nc++] = (med + 1u) / 2u;
-        cands[nc++] = (med + 2u) / 3u;
-    }
-
-    uint32_t uniq[10];
-    size_t nu = 0;
-    for (size_t i = 0; i < nc; i++) {
-        uint32_t v = cands[i];
-        if (v == 0u) {
-            continue;
-        }
-        bool dup = false;
-        for (size_t j = 0; j < nu; j++) {
-            uint32_t x = v * 10u;
-            if (x >= uniq[j] * 9u && x <= uniq[j] * 11u) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup && nu < 10u) {
-            uniq[nu++] = v;
-        }
-    }
-
+    uint32_t uniq[SG_ANZ_TE_MAX_OUT];
+    const size_t nu = sg_anz_te_candidates(d, count, fl, uniq, SG_ANZ_TE_MAX_OUT);
     for (size_t k = 0; k < nu; k++) {
         if (sg_anz_try_2t(d, count, fl, uniq[k], out)) {
             return true;

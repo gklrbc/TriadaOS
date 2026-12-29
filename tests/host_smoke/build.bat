@@ -40,7 +40,14 @@ cl /nologo /std:c11 /utf-8 /W3 /O1 /D_CRT_SECURE_NO_WARNINGS /fsanitize=address 
     "%R%\components\triada_apps\src\app_subghz.c" ^
     "%R%\components\triada_apps\src\app_files.c" ^
     "%R%\components\triada_subghz\src\triada_rawrec.c" ^
-    "%R%\components\triada_subghz\src\triada_binraw.c" > build.log 2>&1
+    "%R%\components\triada_subghz\src\triada_binraw.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g1.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g2.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g3.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g4.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g5.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g6.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
 if errorlevel 1 (
     echo ASan build failed, retrying without ASan...
     type build.log | findstr /i "error"
@@ -67,7 +74,14 @@ if errorlevel 1 (
         "%R%\components\triada_apps\src\app_subghz.c" ^
         "%R%\components\triada_apps\src\app_files.c" ^
         "%R%\components\triada_subghz\src\triada_rawrec.c" ^
-        "%R%\components\triada_subghz\src\triada_binraw.c" > build.log 2>&1
+        "%R%\components\triada_subghz\src\triada_binraw.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g1.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g2.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g3.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g4.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g5.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_g6.c" ^
+    "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
     if errorlevel 1 (
         echo ERROR: build failed
         type build.log

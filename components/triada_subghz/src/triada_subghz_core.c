@@ -1,4 +1,4 @@
-/* triada_subghz_core.c - CC1101 register driver, presets, RSSI spectrum,
+﻿/* triada_subghz_core.c - CC1101 register driver, presets, RSSI spectrum,
  * raw OOK capture ring and Flipper .sub parse/serialize.
  *
  * Pure C11: only the include list below, no ESP-IDF headers, so this file
@@ -7,6 +7,7 @@
 
 #include "triada_subghz.h"
 #include "triada_subghz_internal.h"
+#include "triada_proto_extra.h"
 
 #include <ctype.h>
 #include <stddef.h>
@@ -666,26 +667,22 @@ static bool sg_rec_ring_push(triada_subghz_t* dev, uint16_t val) {
     return true;
 }
 
-/* Push one finished run; the first entry saturates at 65535 us (leading
- * idle gap), later runs split into 65535 us chunks. */
+/* Push one finished run. Every run saturates at 65535 us: consumers rely on
+ * strictly alternating levels indexed by position, and OOK idle gaps longer
+ * than 65 ms are indistinguishable anyway. Splitting a long LOW gap into
+ * several consecutive entries would shift the HIGH/LOW parity of every
+ * following pulse (and poison the Bin RAW classifier), so never split. */
 static void sg_rec_push_run(triada_subghz_t* dev, uint32_t run_us, uint8_t run_level) {
     if (run_us == 0u) {
         return;
     }
-    if (!dev->rec_pushed) {
-        uint16_t val = (run_us > 65535u) ? 65535u : (uint16_t)run_us;
-        if (sg_rec_ring_push(dev, val)) {
-            dev->rec_first_level = (uint8_t)(run_level & 1u);
-            dev->rec_pushed = true;
-        }
-        return;
+    const uint16_t val = (run_us > 65535u) ? 65535u : (uint16_t)run_us;
+    if (!sg_rec_ring_push(dev, val)) {
+        return; /* overflow sticky; keep the ring consistent */
     }
-    while (run_us != 0u) {
-        uint16_t val = (run_us > 65535u) ? 65535u : (uint16_t)run_us;
-        if (!sg_rec_ring_push(dev, val)) {
-            return; /* overflow sticky; keep the ring consistent */
-        }
-        run_us -= val;
+    if (!dev->rec_pushed) {
+        dev->rec_first_level = (uint8_t)(run_level & 1u);
+        dev->rec_pushed = true;
     }
 }
 
@@ -1450,7 +1447,7 @@ size_t triada_subghz_sub_serialize(const triada_subghz_signal_t* sig, char* out,
  * te are <= 65535 and the multipliers are <= 420). */
 #define SG_ANZ_MIN_BITS 8u   /* shortest frame counted as a plausible decode */
 #define SG_ANZ_MAX_BITS 32u  /* maximum bits decoded per frame */
-#define SG_ANZ_CAND_CAP 192u /* TE candidate samples kept per cluster */
+
 
 static bool sg_anz_band(uint16_t d, uint32_t te, uint32_t lo10, uint32_t hi10) {
     uint32_t x = (uint32_t)d * 10u;
@@ -1649,6 +1646,8 @@ static bool sg_anz_pass(const uint16_t* d, size_t count, uint8_t fl, uint32_t te
     }
     out->valid = true;
     out->key = key0;
+    out->key64 = key0;
+    out->key_wide = false;
     out->bit_count = bits0;
     out->te_us = (te > 65535u) ? 65535u : (uint16_t)te;
     out->repeats = repeats;
@@ -1662,19 +1661,6 @@ static bool sg_anz_pass(const uint16_t* d, size_t count, uint8_t fl, uint32_t te
     return true;
 }
 
-/* Median of a small sample (insertion sort; n <= SG_ANZ_CAND_CAP). */
-static uint16_t sg_anz_median(uint16_t* a, size_t n) {
-    for (size_t i = 1; i < n; i++) {
-        uint16_t v = a[i];
-        size_t j = i;
-        while (j > 0u && a[j - 1u] > v) {
-            a[j] = a[j - 1u];
-            j--;
-        }
-        a[j] = v;
-    }
-    return a[n / 2u];
-}
 
 void triada_subghz_analysis_init(triada_subghz_analysis_t* out) {
     if (out == NULL) {
@@ -1695,82 +1681,38 @@ bool triada_subghz_analyze(const uint16_t* durations_us, size_t count, uint8_t f
     }
     out->pulses = (count > 65535u) ? 65535u : (uint16_t)count;
 
-    /* TE candidates from HIGH-level widths: the smallest widths cluster
-     * around TE, the next cluster around 3*TE (its median / 3 is a second
-     * candidate), min/3 covers keys whose HIGH side has no TE-width pulse
-     * (e.g. inverted all-zero keys where the smallest HIGH is 3*TE). */
-    uint16_t buf1[SG_ANZ_CAND_CAP];
-    uint16_t buf2[SG_ANZ_CAND_CAP];
-    size_t n1 = 0;
-    size_t n2 = 0;
-    uint32_t min_high = 0;
-    for (size_t i = 0; i < count; i++) {
-        uint16_t v = durations_us[i];
-        if (v == 0u || sg_anz_level(first_level, i) != 1u) {
-            continue;
-        }
-        if (min_high == 0u || (uint32_t)v < min_high) {
-            min_high = v;
-        }
-    }
-    if (min_high == 0u) {
+    /* TE candidates from clustered HIGH widths (robust against narrow glitch
+     * spikes; see sg_anz_te_candidates). Cluster centers plus their halves
+     * and thirds cover keys whose HIGH side only carries 2*TE/3*TE pulses.
+     * Plain polarity is tried first, then the inverted one. */
+    uint32_t uniq[16];
+    const size_t nu = sg_anz_te_candidates(durations_us, count, first_level, uniq, 16u);
+    if (nu == 0u) {
         return false; /* nothing ever transmits */
-    }
-    uint32_t thr1 = min_high * 2u;
-    uint32_t thr2 = min_high * 6u;
-    for (size_t i = 0; i < count; i++) {
-        uint16_t v = durations_us[i];
-        if (v == 0u || sg_anz_level(first_level, i) != 1u) {
-            continue;
-        }
-        uint32_t v32 = v;
-        if (v32 <= thr1) {
-            if (n1 < SG_ANZ_CAND_CAP) {
-                buf1[n1++] = v;
-            }
-        } else if (v32 <= thr2) {
-            if (n2 < SG_ANZ_CAND_CAP) {
-                buf2[n2++] = v;
-            }
-        }
-    }
-    uint32_t cands[4];
-    size_t ncand = 0;
-    if (n1 > 0u) {
-        cands[ncand++] = sg_anz_median(buf1, n1);
-    }
-    if (n2 > 0u) {
-        cands[ncand++] = ((uint32_t)sg_anz_median(buf2, n2) + 1u) / 3u;
-    }
-    cands[ncand++] = min_high;
-    if (min_high >= 3u) {
-        cands[ncand++] = min_high / 3u;
-    }
-    /* Dedupe candidates within +-10% and try the plain polarity first, then
-     * the inverted one (plain Princeton/PWM signals always decode plain). */
-    uint32_t uniq[4];
-    size_t nu = 0;
-    for (size_t i = 0; i < ncand; i++) {
-        uint32_t v = cands[i];
-        if (v == 0u) {
-            continue;
-        }
-        bool dup = false;
-        for (size_t j = 0; j < nu; j++) {
-            uint32_t x = v * 10u;
-            if (x >= uniq[j] * 9u && x <= uniq[j] * 11u) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup && nu < 4u) {
-            uniq[nu++] = v;
-        }
     }
     /* Static protocol pack first (CAME / Nice FLO / GateTX / Linear): their
      * 2T/3T frames with LOW-first bit pairs could otherwise be half-matched
      * by the generic PWM pass below. */
     if (sg_proto_analyze(durations_us, count, first_level, out)) {
+        out->key64 = out->key;
+        out->key_wide = false;
+        return true;
+    }
+    /* Extended protocol pack (Momentum decoders: Holtek/MegaCode/CAME Atomo/
+     * Nice/FAAC/Alutech/Marantec/Hormann/Somfy/Linear/Intertechno/...). */
+    triada_proto_extra_t ex;
+    if (triada_proto_extra_analyze(durations_us, count, first_level, &ex) && ex.valid) {
+        out->valid = true;
+        strncpy(out->protocol, ex.protocol, sizeof(out->protocol) - 1u);
+        out->protocol[sizeof(out->protocol) - 1u] = '\0';
+        out->key = (uint32_t)ex.key;
+        out->key64 = ex.key;
+        out->key_wide = (ex.bit_count > 32u);
+        out->bit_count = ex.bit_count;
+        out->te_us = ex.te_us;
+        out->repeats = (ex.repeats == 0u) ? 1u : ex.repeats;
+        out->sync_ratio = ex.sync_ratio;
+        out->inverted = false;
         return true;
     }
     for (size_t k = 0; k < nu; k++) {
