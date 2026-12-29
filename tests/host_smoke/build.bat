@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 setlocal
 rem Host interaction smoke/fuzz test: real triada_ui + triada_apps screens,
 rem stubbed ESP backends. Builds with MSVC (+ASan when available) and runs.
@@ -47,7 +47,7 @@ cl /nologo /std:c11 /utf-8 /W3 /O1 /D_CRT_SECURE_NO_WARNINGS /fsanitize=address 
     "%R%\components\triada_subghz\src\triada_proto_g4.c" ^
     "%R%\components\triada_subghz\src\triada_proto_g5.c" ^
     "%R%\components\triada_subghz\src\triada_proto_g6.c" ^
-    "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
+    "%R%\components\triada_subghz\src\triada_sg_worker.c" "%R%\components\triada_subghz\src\triada_proto_static.c" "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
 if errorlevel 1 (
     echo ASan build failed, retrying without ASan...
     type build.log | findstr /i "error"
@@ -81,7 +81,7 @@ if errorlevel 1 (
     "%R%\components\triada_subghz\src\triada_proto_g4.c" ^
     "%R%\components\triada_subghz\src\triada_proto_g5.c" ^
     "%R%\components\triada_subghz\src\triada_proto_g6.c" ^
-    "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
+    "%R%\components\triada_subghz\src\triada_sg_worker.c" "%R%\components\triada_subghz\src\triada_proto_static.c" "%R%\components\triada_subghz\src\triada_proto_extra.c" > build.log 2>&1
     if errorlevel 1 (
         echo ERROR: build failed
         type build.log

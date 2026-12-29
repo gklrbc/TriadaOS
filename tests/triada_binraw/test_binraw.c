@@ -1,4 +1,4 @@
-/* test_binraw.c - host tests for the Bin RAW validator (MSVC, pure C11). */
+﻿/* test_binraw.c - host tests for the Bin RAW validator (MSVC, pure C11). */
 #include "triada_binraw.h"
 
 #include <stdio.h>
@@ -175,6 +175,125 @@ static void test_fuzz(void) {
     }
 }
 
+/* ---- streaming decoder (bin_raw.c feed + data_input_rssi) ---- */
+
+static void dec_feed_capture(triada_binraw_decoder_t* d, const int32_t* raw, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const int32_t v = raw[i];
+        const uint32_t dur = (uint32_t)((v < 0) ? -v : v);
+        triada_binraw_decoder_feed(d, (v > 0) ? 1u : 0u, dur);
+    }
+}
+
+static void test_decoder_basic(void) {
+    static triada_binraw_decoder_t dec;
+    static triada_binraw_detail_t ref;
+    static triada_binraw_result_t res;
+    triada_binraw_decoder_init(&dec);
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(dec.data_raw_ind == 0);
+    CHECK(dec.adaptive_threshold == TRIADA_BINRAW_THRESHOLD_RSSI);
+
+    /* build 8 recurring-gap PWM frames */
+    size_t n = 0;
+    for (int r = 0; r < 8; r++) n = add_pwm_frame(g_buf, n, 0x5A3u, 12, 400, 1);
+    CHECK(triada_binraw_check_detail(g_buf, n, &ref));
+    CHECK(ref.valid);
+
+    /* an edge before the RSSI tick that starts the capture is dropped */
+    triada_binraw_decoder_feed(&dec, 1, 999);
+    CHECK(dec.data_raw_ind == 0);
+
+    /* RSSI above adaptive + 7 dB (-85 + 7 = -78): capture starts */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -70.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_WRITE);
+    CHECK(dec.data_raw_ind == 0);
+    dec_feed_capture(&dec, g_buf, n);
+    CHECK(dec.data_raw_ind == n);
+    CHECK(dec.data_raw[0] == g_buf[0]);
+    CHECK(dec.data_raw[n - 1] == g_buf[n - 1]);
+    /* still above: nothing happens, capture keeps growing */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -75.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_WRITE);
+    /* RSSI drops below -78: burst ends -> classifier accepts -> fires */
+    CHECK(triada_binraw_decoder_rssi(&dec, -85.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(dec.result.valid);
+    CHECK(dec.result.type == ref.type);
+    CHECK(dec.result.te_us == ref.te_us);
+    CHECK(dec.result.bits == ref.bits);
+    CHECK(dec.result.key_bits == ref.key_bits);
+    CHECK(dec.result.hash == ref.hash);
+    CHECK(dec.result.key_bits == 78u); /* 12-bit frame repeated: whole chunk */
+    CHECK(memcmp(dec.result.key, ref.key, 8) == 0);
+    /* same result as triada_binraw_check() */
+    CHECK(triada_binraw_check(g_buf, n, &res));
+    CHECK(res.type == dec.result.type && res.bits == dec.result.bits &&
+          res.te_us == dec.result.te_us);
+
+    /* next RSSI tick above starts a fresh capture */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -60.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_WRITE && dec.data_raw_ind == 0);
+    /* a short capture (< 128 samples) is rejected silently */
+    for (int i = 0; i < 60; i++) triada_binraw_decoder_feed(&dec, (uint8_t)(i & 1), 400);
+    CHECK(!triada_binraw_decoder_rssi(&dec, -90.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+}
+
+static void test_decoder_adaptive_and_reset(void) {
+    static triada_binraw_decoder_t dec;
+    triada_binraw_decoder_init(&dec);
+    /* idle ticks below the limit adapt the noise floor with alpha 0.2 */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -95.0f)); /* -85 + (-10)*0.2 = -87 */
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(dec.adaptive_threshold > -87.01f && dec.adaptive_threshold < -86.99f);
+    /* limit is now -80: a -82 sample is still below, adapts again */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -82.0f)); /* -87 + 5*0.2 = -86 */
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(dec.adaptive_threshold > -86.01f && dec.adaptive_threshold < -85.99f);
+    /* -79 == limit (-86+7): not strictly greater -> adapt again:
+     * -86 + (-79+86)*0.2 = -84.6, limit = -77.6 */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -79.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(dec.adaptive_threshold > -84.61f && dec.adaptive_threshold < -84.59f);
+    CHECK(!triada_binraw_decoder_rssi(&dec, -77.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_WRITE);
+
+    /* buffer full: 2048 entries max, further edges are dropped */
+    for (int i = 0; i < 2048; i++) triada_binraw_decoder_feed(&dec, (uint8_t)(i & 1), 500);
+    CHECK(dec.data_raw_ind == TRIADA_BINRAW_RAW_SIZE);
+    triada_binraw_decoder_feed(&dec, 1, 500); /* sets BufFull and drops */
+    CHECK(dec.step == TRIADA_BINRAW_STEP_BUF_FULL);
+    CHECK(dec.data_raw_ind == TRIADA_BINRAW_RAW_SIZE);
+    triada_binraw_decoder_feed(&dec, 0, 500);
+    CHECK(dec.data_raw_ind == TRIADA_BINRAW_RAW_SIZE);
+    /* still above: BufFull persists */
+    CHECK(!triada_binraw_decoder_rssi(&dec, -60.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_BUF_FULL);
+
+    /* receiver reset -> NoParse; only an idle RSSI tick restores Reset */
+    triada_binraw_decoder_reset(&dec);
+    CHECK(dec.step == TRIADA_BINRAW_STEP_NO_PARSE && dec.data_raw_ind == 0);
+    CHECK(!triada_binraw_decoder_rssi(&dec, -40.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_NO_PARSE);
+    CHECK(!triada_binraw_decoder_rssi(&dec, -90.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_RESET);
+    CHECK(!triada_binraw_decoder_rssi(&dec, -40.0f));
+    CHECK(dec.step == TRIADA_BINRAW_STEP_WRITE);
+}
+
+static void test_decoder_api(void) {
+    triada_binraw_decoder_init(NULL);
+    triada_binraw_decoder_reset(NULL);
+    triada_binraw_decoder_feed(NULL, 1, 100);
+    CHECK(!triada_binraw_decoder_rssi(NULL, -40.0f));
+    /* detail API edge cases */
+    CHECK(!triada_binraw_check_detail(NULL, 300, NULL));
+    static triada_binraw_detail_t d;
+    CHECK(!triada_binraw_check_detail(g_buf, 10, &d));
+    CHECK(!d.valid);
+}
+
 int main(void) {
     test_recurring_gap();
     test_no_gap();
@@ -183,6 +302,9 @@ int main(void) {
     test_noise_rejected();
     test_edges();
     test_fuzz();
+    test_decoder_basic();
+    test_decoder_adaptive_and_reset();
+    test_decoder_api();
     printf("triada_binraw tests: %d checks, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

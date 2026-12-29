@@ -1,158 +1,157 @@
-/* triada_rawrec - Sub-GHz "Read RAW" recorder model for TriadaOS.
+/* triada_rawrec.c - Momentum Read RAW recorder + view model (pure C11).
  *
- * Pure data/state port of the Flipper/Momentum SubGhz Read RAW view
- * mechanics: a bounded duration-sample buffer with a saved flag, plus an
- * RSSI trace ring (100 bar heights) that only scrolls while the signal is
- * at or above the detection threshold. The UI reads the struct and draws
- * it; nothing here touches a radio, a timer or a display.
- */
+ * Reference (read-only): momentum-triada lib/subghz/protocols/raw.c
+ *   subghz_protocol_raw_save_to_file_init / _write / _stop / _pause,
+ *   subghz_protocol_decoder_raw_feed, subghz_protocol_raw_get_sample_write,
+ * and applications/main/subghz/views/subghz_read_raw.c
+ *   subghz_read_raw_add_data_rssi. */
 
 #include "triada_rawrec.h"
 
 #include <string.h>
 
-/* RSSI bar calibration: linear from -105 dBm (0) to -35 dBm (100). */
-#define RAWREC_RSSI_MIN_DBM (-105)
-#define RAWREC_RSSI_MAX_DBM (-35)
-#define RAWREC_RSSI_SPAN_DBM (RAWREC_RSSI_MAX_DBM - RAWREC_RSSI_MIN_DBM)
-/* Value reported before the first rssi() call (always below any threshold,
- * so rssi_above() reads false on a fresh recorder). */
-#define RAWREC_IDLE_DBM RAWREC_RSSI_MIN_DBM
-
-void triada_rawrec_init(triada_rawrec_t* rr, uint32_t freq_hz, uint8_t preset, int8_t threshold_dbm)
-{
+void triada_rawrec_init(triada_rawrec_t* rr) {
     if (rr == NULL) {
         return;
     }
-    memset(rr->samples, 0, sizeof(rr->samples));
-    memset(rr->rssi_hist, 0, sizeof(rr->rssi_hist));
-    rr->count = 0;
-    rr->full = false;
-    rr->recording = false;
-    rr->saved = true;
-    rr->freq_hz = freq_hz;
-    rr->preset = preset;
-    rr->rssi_head = 0;
-    rr->rssi_wrapped = false;
-    rr->rssi_cur = 0;
-    rr->rssi_dbm = RAWREC_IDLE_DBM;
-    rr->threshold_dbm = threshold_dbm;
+    memset(rr, 0, sizeof(*rr));
 }
 
-void triada_rawrec_reset(triada_rawrec_t* rr)
-{
+bool triada_rawrec_open(triada_rawrec_t* rr, triada_rawrec_block_fn cb, void* ctx) {
     if (rr == NULL) {
-        return;
-    }
-    memset(rr->samples, 0, sizeof(rr->samples));
-    memset(rr->rssi_hist, 0, sizeof(rr->rssi_hist));
-    rr->count = 0;
-    rr->full = false;
-    rr->recording = false;
-    rr->saved = true;
-    rr->rssi_head = 0;
-    rr->rssi_wrapped = false;
-    rr->rssi_cur = 0;
-    rr->rssi_dbm = RAWREC_IDLE_DBM;
-    /* freq_hz, preset and threshold_dbm are intentionally kept. */
-}
-
-void triada_rawrec_start(triada_rawrec_t* rr)
-{
-    if (rr == NULL) {
-        return;
-    }
-    rr->recording = true;
-}
-
-void triada_rawrec_stop(triada_rawrec_t* rr)
-{
-    if (rr == NULL) {
-        return;
-    }
-    rr->recording = false;
-}
-
-bool triada_rawrec_append(triada_rawrec_t* rr, const uint16_t* durations_us, size_t n)
-{
-    size_t room;
-    size_t take;
-
-    if (rr == NULL || durations_us == NULL || n == 0) {
         return false;
     }
-    if (!rr->recording || rr->full) {
-        return false;
-    }
-
-    room = (size_t)TRIADA_RAWREC_MAX_SAMPLES - rr->count;
-    take = (n < room) ? n : room;
-    memcpy(&rr->samples[rr->count], durations_us, take * sizeof(uint16_t));
-    rr->count += take;
-    rr->saved = false;
-    if (rr->count >= (size_t)TRIADA_RAWREC_MAX_SAMPLES) {
-        rr->count = (size_t)TRIADA_RAWREC_MAX_SAMPLES;
-        rr->full = true;
-        rr->recording = false;
-    }
+    rr->ind = 0u;
+    rr->sample_write = 0u;
+    rr->last_level = 0u; /* raw.c: last_level = false */
+    rr->paused = false;
+    rr->open = true;
+    rr->write_cb = cb;
+    rr->write_ctx = ctx;
     return true;
 }
 
-bool triada_rawrec_is_full(const triada_rawrec_t* rr)
-{
-    return (rr != NULL) && rr->full;
+static void rr_flush_block(triada_rawrec_t* rr) {
+    if (rr->ind == 0u) {
+        return;
+    }
+    if (rr->write_cb != NULL) {
+        rr->write_cb(rr->write_ctx, rr->block, (size_t)rr->ind);
+    }
+    rr->sample_write += (uint32_t)rr->ind;
+    rr->ind = 0u;
 }
 
-void triada_rawrec_mark_saved(triada_rawrec_t* rr)
-{
+void triada_rawrec_feed(triada_rawrec_t* rr, uint8_t level, uint32_t duration_us) {
     if (rr == NULL) {
         return;
     }
-    rr->saved = true;
+    /* raw.c subghz_protocol_decoder_raw_feed():
+     *   if((!pause && (upload_raw != NULL)) && (duration < 1000000)) {
+     *       if(duration > te_short 50) {
+     *           if(last_level != level) {
+     *               last_level = level;
+     *               upload_raw[ind_write++] = level ? duration : -duration;
+     *           }
+     *       }
+     *       if(ind_write == 512) save_to_file_write();
+     *   } */
+    if (rr->paused || !rr->open || duration_us >= TRIADA_RAWREC_MAX_DURATION_US) {
+        return;
+    }
+    const uint8_t lvl = (uint8_t)(level & 1u);
+    if (duration_us > TRIADA_RAWREC_TE_SHORT) {
+        if (rr->last_level != lvl) {
+            rr->last_level = lvl;
+            rr->block[rr->ind++] =
+                lvl ? (int32_t)duration_us : -(int32_t)duration_us;
+        }
+    }
+    if (rr->ind >= (uint16_t)TRIADA_RAWREC_BLOCK) {
+        rr_flush_block(rr);
+    }
 }
 
-void triada_rawrec_set_threshold(triada_rawrec_t* rr, int8_t threshold_dbm)
-{
+void triada_rawrec_pause(triada_rawrec_t* rr, bool pause) {
     if (rr == NULL) {
         return;
     }
-    rr->threshold_dbm = threshold_dbm;
+    if (rr->paused != pause) {
+        rr->paused = pause;
+    }
 }
 
-uint8_t triada_rawrec_rssi_bar(int8_t dbm)
-{
-    int v = (int)dbm - RAWREC_RSSI_MIN_DBM; /* 0 at -105 dBm, 70 at -35 dBm */
-
-    if (v <= 0) {
-        return 0;
-    }
-    if (v >= RAWREC_RSSI_SPAN_DBM) {
-        return 100;
-    }
-    return (uint8_t)((v * 100) / RAWREC_RSSI_SPAN_DBM);
+bool triada_rawrec_is_paused(const triada_rawrec_t* rr) {
+    return (rr != NULL) && rr->paused;
 }
 
-void triada_rawrec_rssi(triada_rawrec_t* rr, int8_t dbm)
-{
+bool triada_rawrec_is_open(const triada_rawrec_t* rr) {
+    return (rr != NULL) && rr->open;
+}
+
+bool triada_rawrec_close(triada_rawrec_t* rr) {
+    if (rr == NULL) {
+        return false;
+    }
+    /* save_to_file_stop(): flush a partial block, close the file. */
+    bool flushed = false;
+    if (rr->open && rr->ind != 0u) {
+        rr_flush_block(rr);
+        flushed = true;
+    }
+    rr->open = false;
+    return flushed;
+}
+
+size_t triada_rawrec_sample_count(const triada_rawrec_t* rr) {
+    if (rr == NULL) {
+        return 0u;
+    }
+    return (size_t)rr->sample_write + (size_t)rr->ind;
+}
+
+/* ------------------------------------------------------------------ */
+/* View model (subghz_read_raw)                                        */
+/* ------------------------------------------------------------------ */
+
+void triada_rawrec_view_reset(triada_rawrec_t* rr) {
     if (rr == NULL) {
         return;
     }
-    rr->rssi_cur = triada_rawrec_rssi_bar(dbm);
+    /* set_status(): ind_write = 0, rssi_history_end = false, "0 spl." */
+    rr->rssi_head = 0u;
+    rr->rssi_wrapped = false;
+    rr->rssi_cur = 0u;
+}
+
+uint8_t triada_rawrec_rssi_bar(int8_t dbm) {
+    const float rssi = (float)dbm;
+    if (rssi < TRIADA_RAWREC_RSSI_MIN_DBM) {
+        return 0u;
+    }
+    const float v = (rssi - TRIADA_RAWREC_RSSI_MIN_DBM) / TRIADA_RAWREC_RSSI_DIVISOR;
+    if (v >= 255.0f) {
+        return 255u;
+    }
+    return (uint8_t)v;
+}
+
+void triada_rawrec_view_rssi(triada_rawrec_t* rr, int8_t dbm, bool trace) {
+    if (rr == NULL) {
+        return;
+    }
+    const uint8_t bar = triada_rawrec_rssi_bar(dbm);
+    rr->rssi_cur = bar;
     rr->rssi_dbm = dbm;
-    if (dbm >= rr->threshold_dbm) {
-        /* Signal above threshold: append the bar and scroll the trace. */
-        rr->rssi_hist[rr->rssi_head] = rr->rssi_cur;
-        rr->rssi_head = (uint8_t)((rr->rssi_head + 1u) % (unsigned)TRIADA_RAWREC_RSSI_POINTS);
-        if (rr->rssi_head == 0) {
+    if (trace) {
+        rr->rssi_hist[rr->rssi_head++] = bar;
+        if (rr->rssi_head >= (uint8_t)TRIADA_RAWREC_RSSI_POINTS) {
             rr->rssi_wrapped = true;
+            rr->rssi_head = 0u;
         }
     } else {
-        /* Below threshold: hold the trace (overwrite current slot in place). */
-        rr->rssi_hist[rr->rssi_head] = rr->rssi_cur;
+        /* subghz_read_raw_add_data_rssi(): trace == false overwrites the
+         * slot at ind_write without advancing it. */
+        rr->rssi_hist[rr->rssi_head] = bar;
     }
-}
-
-bool triada_rawrec_rssi_above(const triada_rawrec_t* rr)
-{
-    return (rr != NULL) && (rr->rssi_dbm >= rr->threshold_dbm);
 }

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 /* triada_proto_extra - additional static OOK protocol recognisers ported from
  * Momentum's lib/subghz/protocols decoders (Holtek/MegaCode/CAME/Nice/FAAC/
  * Alutech/Marantec/Hormann/Somfy/Linear/Intertechno/... family).
@@ -18,7 +18,7 @@ extern "C" {
 
 typedef struct {
     bool valid;
-    char protocol[16];   /* exact Momentum/Flipper protocol name */
+    char protocol[24];   /* exact Momentum/Flipper protocol name */
     uint64_t key;        /* decoded data bits, MSB-first, low bit_count bits */
     uint8_t bit_count;   /* number of decoded bits (1..64) */
     uint16_t te_us;      /* nominal base pulse width, microseconds */
@@ -48,6 +48,7 @@ bool triada_proto_g5_analyze(const uint16_t* d, size_t count, uint8_t first_leve
                              triada_proto_extra_t* out);
 bool triada_proto_g6_analyze(const uint16_t* d, size_t count, uint8_t first_level,
                              triada_proto_extra_t* out);
+
 
 /* Combined entry: tries every group in order and returns the first match. */
 bool triada_proto_extra_analyze(const uint16_t* d, size_t count, uint8_t first_level,

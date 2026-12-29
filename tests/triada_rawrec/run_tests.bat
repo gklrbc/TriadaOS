@@ -19,8 +19,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cl /nologo /std:c11 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_subghz\include /Fe:test_rawrec.exe test_rawrec.c ..\..\components\triada_subghz\src\triada_rawrec.c
+cl /nologo /std:c11 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I..\..\components\triada_subghz\include /Fe:test_rawrec.exe test_rawrec.c ..\..\components\triada_subghz\src\triada_rawrec.c ..\..\components\triada_subghz\src\triada_sg_worker.c
 if errorlevel 1 exit /b 1
 
 test_rawrec.exe
 exit /b %errorlevel%
+

@@ -268,3 +268,55 @@
   `triadaos.bin` 0x1310c0 (~1.19 МБ), merged `triadaos_merged.bin` 1 380 544 Б,
   SHA-256 `1F61C005FC1C89942AA233B75B874805607A0F3CFFA3631883D57D5C18FD9531` (лежит на SD:
   `F:\firmware\triadaos_merged.bin`).
+
+### Седьмой раунд (29.12): полный порт механики Sub-GHz Read и Read RAW
+- **Убран «мусор» из Read**: эвристический generic-PWM анализатор (и три подгона под TE)
+  больше не участвует в приёме — в Read работают только настоящие декодеры протоколов.
+  Проверено на реальных захватах Momentum (`*_raw.sub`): потоковые декодеры срабатывают
+  ровно на своём протоколе (CAME 35 кадров, Nice FLO 7, GateTX 27, Linear 53, Princeton 8),
+  ни один чужой захват не даёт ложных срабатываний.
+- **Read — механика Momentum целиком**:
+  - `subghz_worker`-фильтр (30 мкс): глитч-спайки складываются в текущий импульс без смены
+    уровня, одинаковые уровни сливаются (`triada_sg_worker.c`).
+  - Потоковые статические декодеры `princeton/came/nice_flo/gate_tx/linear` — точные
+    `feed()`-автоматы Momentum (Princeton требует 24 бита и двух одинаковых кадров подряд,
+    считает TE и Guard_time) (`triada_proto_static.c`).
+  - Расширенный пакет g1..g6 (23 протокола) оценивается по скользящему окну 1024 импульса
+    с учётом «висящей» хвостовой LOW-паузы; при срабатывании любого декодера приёмник
+    сбрасывается, как `subghz_receiver_reset()`.
+  - История 55 записей (в PSRAM/heap для RAW-копий): дедупликация по хэшу протокола в окне
+    500 мс (повтор продлевает окно, как в Momentum), опция «Delete old signals» (иначе
+    «FULL» и новые не пишутся), выбор новейшего сигнала, показ времени сигнала вместо ключа
+    при выборе/добавлении (1.5 с), бейдж `NN/55 H B` в статус-строке (H — hopping, B — Bin RAW).
+  - **Config**: Frequency, Modulation, Hopping/Hopping RSSI, Bin RAW (OFF), Ignore ReversRB2,
+    Ignore Alarms, Ignore Sensors, Ignore Princeton, Ignore Nice FloR-S, Delete old signals,
+    Reset to default (дефолты Momentum: фильтр Decodable, ignore 0, Bin RAW OFF, «Delete old» OFF).
+  - **Bin RAW**: полный порт декодера `bin_raw.c` (`triada_binraw_decoder_*`: Reset/Write/
+    BufFull/NoParse, захват по RSSI > адаптивный порог + 7 дБ, до 2048 отсчётов, анализ по
+    падению RSSI, адаптация шума 0.2, сброс приёмника после кадра; результат — биты/TE/хэш/ключ).
+  - Карточка сигнала: Send / Save .sub / Delete; hold SEL в списке — удалить выбранный;
+    выход с принятыми сигналами — «Exit to Sub-GHz Menu? All unsaved data will be lost!».
+- **Read RAW — полная механика записи**:
+  - `triada_rawrec` переписан под `raw.c`: блок 512 сэмплов, `RAW_Data:` строки пишутся в
+    `/sdcard/subghz/RAW_.sub` на лету (заголовок Flipper SubGhz RAW File, Frequency, Preset,
+    Protocol RAW), знаковые длительности (+HIGH/−LOW), только смена уровня, 50 мкс < dur < 1 с.
+  - Порог RSSI (`triada_thr_rssi_*`, порт `subghz_threshold_rssi.c`): «-----» (−90 dBm) —
+    запись всего; иначе пауза записи после 10 подряд тиков ниже порога и мгновенное
+    возобновление по одному тику выше; тик 100 мс, как в Momentum.
+  - Вид: шкала бара 0..255 `(rssi+90)/2.7`, кольцо 100 точек (trace только пока above,
+    иначе перезапись текущего слота), линия порога только при включённом пороге, счётчик
+    `N spl.` = реально записанные импульсы.
+  - Поток состояний: START (Config / REC) → REC (SEL stop, мигание REC) → IDLE
+    (Erase / Send / Save; hold SEL на Send — непрерывная отправка; Erase удаляет RAW_.sub) →
+    SAVED (New / Send / More: Decode / Rename / Delete); Save — переименование RAW_.sub в
+    `RAW_NN.sub` с проверкой существования имени; выход из IDLE с несохранёнными данными —
+    подтверждение с удалением временного файла; RAW_.sub без SD не создаётся («Requires an SD card»).
+  - Send/Decode работают по загруженному RAW-сигналу (до 8192 импульсов в RAM, запись в файл
+    не ограничена).
+- Тесты: новые `triada_sg_worker` 401 (фильтр, порог, 5 потоковых декодеров: реальные кадры,
+  обрезания, шум, API), `triada_rawrec` 94 (переписан), `triada_binraw` 90 (+декодер);
+  `triada_subghz` 969, g1..g6 96/8150/101/224/112/119, weather 625, ir, wifi 189, nrf24,
+  ble 146, `host_smoke` ASan PASS (тур subghz 125 шагов + 60 000 случайных шагов). Прошивка:
+  `triadaos.bin` 0x132f40 (~1.20 МБ), merged `triadaos_merged.bin` 1 388 352 Б,
+  SHA-256 `77970A39FFAB1A3F831A6E74CA8A6318CB0F4958175DA39D9544F29003587003`
+  (SD `F:` на момент сборки не была подключена — файл в `TriadaOS\build_triada\triadaos_merged.bin`).

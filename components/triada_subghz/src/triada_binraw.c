@@ -1,20 +1,19 @@
-/* triada_binraw.c - pure C11 port of Momentum's Bin RAW validator.
+/* triada_binraw.c - pure C11 port of Momentum's Bin RAW validator/decoder.
  *
  * Source reference (read-only): momentum-triada lib/subghz/protocols/bin_raw.c
- *   subghz_protocol_bin_raw_check_remote_controller() and the small helpers
- *   subghz_protocol_bin_raw_get_full_byte(), subghz_protocol_blocks_set_bit_array().
- * Debug logging, encoders, (de)serialization and the RSSI state machine are
- * intentionally not part of this module. */
+ *   subghz_protocol_bin_raw_check_remote_controller(), the helpers
+ *   subghz_protocol_bin_raw_get_full_byte()/set_bit_array()/add_bytes(), and
+ *   the streaming decoder (feed + data_input_rssi state machine). */
 
 #include "triada_binraw.h"
 
 #include <string.h>
 
-#define BR_BUF_RAW_SIZE 2048
-#define BR_BUF_DATA_SIZE 512
+#define BR_BUF_RAW_SIZE TRIADA_BINRAW_RAW_SIZE
+#define BR_BUF_DATA_SIZE TRIADA_BINRAW_DATA_SIZE
 #define BR_SEARCH_CLASSES 20
 #define BR_TE_MIN_COUNT 40
-#define BR_MAX_MARKUP_COUNT 20
+#define BR_MAX_MARKUP_COUNT TRIADA_BINRAW_MAX_MARKUP
 #define BR_TE_LONG 65000u
 
 typedef struct {
@@ -64,10 +63,28 @@ static float br_diff_i(int32_t x, int32_t y) {
     return (x < y) ? (float)(y - x) : (float)(x - y);
 }
 
-bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_result_t* out) {
-    if (out != NULL) {
-        memset(out, 0, sizeof(*out));
-        out->type = TRIADA_BINRAW_TYPE_UNKNOWN;
+/* subghz_protocol_blocks_add_bytes(): sum of bytes, low 8 bits. */
+static uint8_t br_add_bytes(const uint8_t* msg, size_t size) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < size; i++) {
+        sum += msg[i];
+    }
+    return (uint8_t)sum;
+}
+
+/* Core classifier. data[] and markup[] are caller-provided scratch buffers
+ * (zeroed here) so the streaming decoder can keep the decoded result. */
+static bool br_check_impl(
+    const int32_t* data_raw,
+    size_t count,
+    uint8_t* data,
+    br_markup_t* markup,
+    triada_binraw_detail_t* detail) {
+    memset(data, 0, BR_BUF_DATA_SIZE);
+    memset(markup, 0, BR_MAX_MARKUP_COUNT * sizeof(br_markup_t));
+    if (detail != NULL) {
+        memset(detail, 0, sizeof(*detail));
+        detail->type = TRIADA_BINRAW_TYPE_UNKNOWN;
     }
     /* The reference expects at least 100 trailing samples to strip; shorter
      * captures are rejected safely instead of underflowing. */
@@ -79,11 +96,6 @@ bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_re
     br_class_t classes[BR_SEARCH_CLASSES];
     memset(classes, 0, sizeof(classes));
 
-    uint8_t data[BR_BUF_DATA_SIZE];
-    memset(data, 0, sizeof(data));
-
-    br_markup_t markup[BR_MAX_MARKUP_COUNT];
-    memset(markup, 0, sizeof(markup));
     uint16_t data_markup_ind = 0;
 
     size_t ind = 0;
@@ -294,7 +306,7 @@ bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_re
                               (size_t)byte_count - 1u) == 0) {
                         br_markup_t markup_temp[BR_MAX_MARKUP_COUNT];
                         memcpy(markup_temp, markup, sizeof(markup_temp));
-                        memset(markup, 0, sizeof(markup));
+                        memset(markup, 0, BR_MAX_MARKUP_COUNT * sizeof(br_markup_t));
                         for (size_t index = i; index < y; index++) {
                             markup[index - i].bit_count = markup_temp[y - index - 1u].bit_count;
                             markup[index - i].byte_bias = markup_temp[y - index - 1u].byte_bias;
@@ -311,7 +323,7 @@ bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_re
             if (data_temp != 0) {
                 br_markup_t markup_temp[BR_MAX_MARKUP_COUNT];
                 memcpy(markup_temp, markup, sizeof(markup_temp));
-                memset(markup, 0, sizeof(markup));
+                memset(markup, 0, BR_MAX_MARKUP_COUNT * sizeof(br_markup_t));
                 const uint16_t byte_count = br_get_full_byte((uint16_t)data_temp);
                 uint16_t index = 0;
                 uint16_t it = BR_MAX_MARKUP_COUNT;
@@ -382,7 +394,7 @@ bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_re
         }
     }
 
-    if (out != NULL) {
+    if (detail != NULL) {
         uint16_t bits = 0;
         for (size_t i = 0; i < BR_MAX_MARKUP_COUNT; i++) {
             if (markup[i].bit_count == 0u) {
@@ -390,12 +402,58 @@ bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_re
             }
             bits = (uint16_t)(bits + markup[i].bit_count);
         }
-        out->valid = true;
-        out->te_us = te;
-        out->type = bin_raw_type;
-        out->bits = bits;
+        detail->valid = true;
+        detail->te_us = te;
+        detail->type = bin_raw_type;
+        detail->bits = bits;
+        memcpy(detail->data, data, BR_BUF_DATA_SIZE);
+        for (size_t i = 0; i < BR_MAX_MARKUP_COUNT; i++) {
+            detail->markup[i].byte_bias = markup[i].byte_bias;
+            detail->markup[i].bit_count = markup[i].bit_count;
+        }
+        detail->key_bits = markup[0].bit_count;
+        const uint16_t full = br_get_full_byte(markup[0].bit_count);
+        if (markup[0].byte_bias + full <= BR_BUF_DATA_SIZE && full > 0u) {
+            detail->hash = br_add_bytes(data + markup[0].byte_bias, (size_t)full);
+            const size_t ncopy = (full > sizeof(detail->key)) ? sizeof(detail->key) : (size_t)full;
+            memcpy(detail->key, data + markup[0].byte_bias, ncopy);
+        }
+        (void)te_ok;
     }
     return true;
+}
+
+bool triada_binraw_check(const int32_t* data_raw, size_t count, triada_binraw_result_t* out) {
+    uint8_t data[BR_BUF_DATA_SIZE];
+    br_markup_t markup[BR_MAX_MARKUP_COUNT];
+    triada_binraw_detail_t detail;
+    bool ok = br_check_impl(data_raw, count, data, markup, &detail);
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        if (ok) {
+            out->valid = detail.valid;
+            out->te_us = detail.te_us;
+            out->type = detail.type;
+            out->bits = detail.bits;
+        } else {
+            out->type = TRIADA_BINRAW_TYPE_UNKNOWN;
+        }
+    } else if (!ok) {
+        return false;
+    }
+    return ok;
+}
+
+bool triada_binraw_check_detail(
+    const int32_t* data_raw,
+    size_t count,
+    triada_binraw_detail_t* out) {
+    uint8_t data[BR_BUF_DATA_SIZE];
+    br_markup_t markup[BR_MAX_MARKUP_COUNT];
+    if (out == NULL) {
+        return br_check_impl(data_raw, count, data, markup, NULL);
+    }
+    return br_check_impl(data_raw, count, data, markup, out);
 }
 
 const char* triada_binraw_type_name(triada_binraw_type_t type) {
@@ -413,5 +471,80 @@ const char* triada_binraw_type_name(triada_binraw_type_t type) {
     case TRIADA_BINRAW_TYPE_UNKNOWN:
     default:
         return "Unknown";
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming decoder (bin_raw.c feed + data_input_rssi)                */
+/* ------------------------------------------------------------------ */
+
+void triada_binraw_decoder_init(triada_binraw_decoder_t* d) {
+    if (d == NULL) {
+        return;
+    }
+    memset(d, 0, sizeof(*d));
+    d->step = TRIADA_BINRAW_STEP_RESET;
+    d->adaptive_threshold = TRIADA_BINRAW_THRESHOLD_RSSI;
+}
+
+void triada_binraw_decoder_reset(triada_binraw_decoder_t* d) {
+    if (d == NULL) {
+        return;
+    }
+    /* subghz_protocol_decoder_bin_raw_reset(): NoParse + data_raw_ind = 0. */
+    d->step = TRIADA_BINRAW_STEP_NO_PARSE;
+    d->data_raw_ind = 0u;
+}
+
+void triada_binraw_decoder_feed(triada_binraw_decoder_t* d, uint8_t level, uint32_t duration_us) {
+    if (d == NULL) {
+        return;
+    }
+    if (d->step == TRIADA_BINRAW_STEP_WRITE) {
+        if (d->data_raw_ind == (size_t)BR_BUF_RAW_SIZE) {
+            d->step = TRIADA_BINRAW_STEP_BUF_FULL;
+        } else {
+            d->data_raw[d->data_raw_ind++] =
+                (level != 0u) ? (int32_t)duration_us : -(int32_t)duration_us;
+        }
+    }
+}
+
+bool triada_binraw_decoder_rssi(triada_binraw_decoder_t* d, float rssi_dbm) {
+    if (d == NULL) {
+        return false;
+    }
+    const float limit = d->adaptive_threshold + TRIADA_BINRAW_DELTA_RSSI;
+    switch (d->step) {
+    case TRIADA_BINRAW_STEP_RESET:
+        if (rssi_dbm > limit) {
+            d->data_raw_ind = 0u;
+            memset(d->data_raw, 0, sizeof(d->data_raw));
+            d->step = TRIADA_BINRAW_STEP_WRITE;
+        } else {
+            d->adaptive_threshold += (rssi_dbm - d->adaptive_threshold) * 0.2f;
+        }
+        return false;
+    case TRIADA_BINRAW_STEP_BUF_FULL:
+    case TRIADA_BINRAW_STEP_WRITE:
+        if (rssi_dbm < limit) {
+            d->step = TRIADA_BINRAW_STEP_RESET;
+            if (d->data_raw_ind >= (size_t)TRIADA_BINRAW_MIN_DATA_COUNT) {
+                uint8_t data[BR_BUF_DATA_SIZE];
+                br_markup_t markup[BR_MAX_MARKUP_COUNT];
+                if (br_check_impl(d->data_raw, d->data_raw_ind, data, markup, &d->result)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    case TRIADA_BINRAW_STEP_NO_PARSE:
+    default:
+        /* the reference restores Reset once the air is below the adaptive
+         * threshold again */
+        if (rssi_dbm < limit) {
+            d->step = TRIADA_BINRAW_STEP_RESET;
+        }
+        return false;
     }
 }

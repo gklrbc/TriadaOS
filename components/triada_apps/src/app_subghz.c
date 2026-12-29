@@ -15,6 +15,9 @@
 #include "triada_binraw.h"
 #include "triada_subghz.h"
 #include "triada_rawrec.h"
+#include "triada_sg_worker.h"
+#include "triada_proto_static.h"
+#include "triada_proto_extra.h"
 #include "triada_weather.h"
 
 #define SG_SPEC_POINTS 64
@@ -715,33 +718,47 @@ static TriadaScreen* sg_ms_screen(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Receiver: live Read (Momentum-style): history, info, config, Bin RAW       */
+/* Receiver: full Momentum Read mechanics                                    */
+/*   - subghz_worker 30 us spike/same-level edge filter                      */
+/*   - streaming static decoders (GateTX, Nice FLO, CAME, Princeton, Linear) */
+/*   - extended protocol pack (g1..g6) evaluated over the rolling window     */
+/*   - Bin RAW decoder (RSSI-gated, adaptive noise floor) when enabled       */
+/*   - 55-entry history: 500 ms hash dedupe, delete-old option, ignore flags */
 /* ------------------------------------------------------------------------- */
 
-#define SG_RX_HISTORY_MAX 8
-#define SG_RX_CAPTURE_MAX 1024
-#define SG_RX_POLL_MS 10u
+#define SG_RX_HISTORY_MAX 55
+#define SG_RX_WIN_MAX 1024
+#define SG_RX_CAPTURE_MAX 1024 /* weather capture buffer */
 #define SG_RX_QUIET_MS 250u
 #define SG_RX_MIN_PULSES 8u
+#define SG_RX_POLL_MS 10u
+#define SG_RX_RSSI_MS 100u
+#define SG_RX_DUPE_MS 500u
+#define SG_RX_EVAL_MIN_MS 30u
 #define SG_RX_FREQ_MIN_HZ 290000000u
 #define SG_RX_FREQ_MAX_HZ 930000000u
 #define SG_RX_HOPPER_COUNT 6
 #define SG_RSSI_THR_COUNT 11
 
+/* Protocol type (SubGhzProtocolType in Momentum). */
+enum { SG_RXT_UNKNOWN = 0, SG_RXT_STATIC = 1, SG_RXT_DYNAMIC = 2, SG_RXT_RAW = 3, SG_RXT_BINRAW = 6 };
+
+/* Receiver history item. */
 typedef struct {
     bool used;
-    char protocol[16];
+    uint8_t type;
+    char protocol[24];
     uint64_t key;
     uint8_t bits;
     uint16_t te_us;
     uint8_t repeats;
     bool inverted;
-    bool is_raw;  /* true: replay/save as RAW timings */
-    bool has_key; /* true: protocol + key decoded (even when replayed as RAW) */
+    bool is_raw;  /* replay/save as RAW timings */
+    bool has_key; /* protocol + key decoded (shown even when replayed as RAW) */
     uint32_t freq_hz;
-    uint32_t epoch;
-    triada_subghz_signal_t sig; /* .raw_data borrows raw_buf[] for raw items */
-    uint16_t raw_buf[SG_RX_CAPTURE_MAX];
+    uint32_t epoch; /* unix time when added (0 = unknown) */
+    triada_subghz_signal_t sig;
+    uint16_t* raw_buf; /* owned raw capture for is_raw items */
     size_t raw_count;
 } sg_rx_item_t;
 
@@ -768,39 +785,62 @@ static const uint32_t k_hopper_freqs[SG_RX_HOPPER_COUNT] = {315000000u, 39000000
                                                             433920000u, 434420000u, 868350000u};
 
 /* RAW threshold choices (Momentum raw_threshold_rssi): index 0 = "-----"
- * (disabled: everything counts as above), then -85..-40 dBm. */
+ * (-90 dBm = SUBGHZ_RAW_THRESHOLD_MIN, disables RSSI gating), -85..-40 dBm. */
 static const int8_t k_rssi_thr_values[SG_RSSI_THR_COUNT] = {-90, -85, -80, -75, -70, -65,
                                                             -60, -55, -50, -45, -40};
+
+/* Ignore-filter bits (Momentum SubGhzProtocolFilter). */
+#define SG_IGN_REVERSRB2 (1u << 0)
+#define SG_IGN_ALARMS (1u << 1)
+#define SG_IGN_SENSORS (1u << 2)
+#define SG_IGN_PRINCETON (1u << 3)
+#define SG_IGN_NICEFLORS (1u << 4)
 
 static sg_rx_item_t s_rx_items[SG_RX_HISTORY_MAX];
 static int s_rx_item_count;
 static int s_rx_sel;
 static int s_rx_top;
+static bool s_rx_added_any; /* signals added during this receiver session */
+static bool s_rx_memory_full;
+static uint32_t s_rx_flash_ms;
+static uint32_t s_rx_show_time_ms; /* selection shows its time until this ms */
 
-static uint16_t s_rx_buf[SG_RX_CAPTURE_MAX];
-static size_t s_rx_buf_count;
 static bool s_rx_recording;
 static bool s_rx_enabled;
-static uint32_t s_rx_last_data_ms;
 static uint32_t s_rx_last_poll_ms;
 static uint32_t s_rx_last_rssi_ms;
 static uint32_t s_rx_anim_ms;
-static uint32_t s_rx_flash_ms;
 static uint32_t s_rx_freq_hz;
 static int8_t s_rx_rssi_dbm = -120;
-static int8_t s_rx_peak_dbm = -120;
+static int8_t s_rx_peak_dbm = -127;
 
-/* Receiver settings (kept while the app is open; defaults match Momentum). */
+/* Receiver settings (kept while the app is open; Momentum defaults). */
 static uint8_t s_rx_preset = TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC;
-static bool s_bin_raw_enabled = false;
-static uint8_t s_rssi_thr_idx = 1; /* -85 dBm */
-static uint8_t s_hop_mode = 0;     /* 0 = OFF, 1..11 = -90..-40 dBm stay threshold */
-static int s_hop_idx = 3;          /* 433.920 MHz */
+static bool s_bin_raw_enabled = false; /* filter |= SubGhzProtocolFlag_BinRAW */
+static uint32_t s_rx_ignore_filter;    /* SG_IGN_* bits */
+static bool s_delete_old;              /* delete oldest signal when memory is full */
+static uint8_t s_rssi_thr_idx = 0;     /* 0 = "-----" (no gating) */
+static uint8_t s_hop_mode = 0;         /* 0 = OFF, 1..11 = -90..-40 dBm stay threshold */
+static int s_hop_idx = 3;              /* 433.920 MHz */
 static uint32_t s_rx_last_hop_ms;
 static uint32_t s_rx_hop_stay_until;
-static float s_binraw_noise_dbm = -85.0f;
 
-static int32_t s_binraw_scratch[SG_RX_CAPTURE_MAX];
+/* Streaming receiver pipeline. */
+static triada_sg_worker_t s_rx_worker;
+static triada_static_rx_t s_rx_static;
+static uint16_t s_rx_win[SG_RX_WIN_MAX];
+static size_t s_rx_win_count;
+static uint8_t s_rx_win_first_level;
+static uint16_t s_rx_eval[SG_RX_WIN_MAX + 1];
+static bool s_rx_win_new;
+static uint32_t s_rx_last_edge_ms;
+static uint32_t s_rx_last_eval_ms;
+static uint8_t s_rx_next_level;
+static bool s_rx_first_run;
+static triada_binraw_decoder_t* s_rx_binraw; /* allocated lazily (~8.6 KB) */
+static uint16_t s_rx_last_hash;
+static uint32_t s_rx_last_hash_ms;
+static bool s_rx_has_hash;
 
 static TriadaScreen* sg_config_screen(void);
 static TriadaScreen* sg_item_screen(void);
@@ -817,7 +857,7 @@ static uint32_t sg_rx_frequency(void) {
 }
 
 static int8_t sg_thr_dbm(void) {
-    return (s_rssi_thr_idx == 0) ? (int8_t)-127 : k_rssi_thr_values[s_rssi_thr_idx];
+    return k_rssi_thr_values[s_rssi_thr_idx % SG_RSSI_THR_COUNT];
 }
 
 static float sg_hop_stay_threshold(void) {
@@ -831,11 +871,52 @@ static int sg_hop_index_for_freq(uint32_t hz) {
     return 3; /* 433.920 */
 }
 
-static void sg_rx_fix_raw_ptrs(void) {
-    for(int i = 0; i < SG_RX_HISTORY_MAX; i++) {
-        sg_rx_item_t* it = &s_rx_items[i];
-        if(it->used && it->is_raw) it->sig.raw_data = it->raw_buf;
+/* Protocol -> ignore flags (Momentum protocol->flag bits). */
+static uint32_t sg_proto_filter_flags(const char* name) {
+    if(!name) return 0u;
+    if(strcmp(name, "Princeton") == 0) return SG_IGN_PRINCETON;
+    if(strcmp(name, "Nice FloR-S") == 0) return SG_IGN_NICEFLORS;
+    if(strcmp(name, "Revers_RB2") == 0) return SG_IGN_REVERSRB2;
+    if(strcmp(name, "GangQi") == 0 || strcmp(name, "Hollarm") == 0) return SG_IGN_ALARMS;
+    if(strcmp(name, "Feron") == 0 || strcmp(name, "Honeywell WDB") == 0 ||
+       strcmp(name, "Legrand") == 0 || strcmp(name, "Magellan") == 0)
+        return SG_IGN_SENSORS;
+    return 0u;
+}
+
+static bool sg_rx_ignored(const char* proto) {
+    return (sg_proto_filter_flags(proto) & s_rx_ignore_filter) != 0u;
+}
+
+static uint16_t sg_proto_hash(const char* name, uint64_t key, uint8_t bits) {
+    uint32_t h = 2166136261u;
+    for(const char* p = name; p && *p; p++) {
+        h ^= (uint8_t)*p;
+        h *= 16777619u;
     }
+    for(int i = 0; i < 8; i++) {
+        h ^= (uint8_t)((key >> (8 * i)) & 0xFFu);
+        h *= 16777619u;
+    }
+    h ^= bits;
+    h *= 16777619u;
+    return (uint16_t)(h ^ (h >> 16));
+}
+
+static uint32_t sg_epoch_now(void) {
+    const time_t now = time(NULL);
+    return (now > 1577836800) ? (uint32_t)now : 0u;
+}
+
+/* "HH:MM:SS" (UTC arithmetic; no timezone database needed). */
+static void sg_time_str(uint32_t epoch, char* out, size_t cap) {
+    if(epoch == 0) {
+        snprintf(out, cap, "--:--:--");
+        return;
+    }
+    const uint32_t s = epoch % 86400u;
+    snprintf(out, cap, "%02u:%02u:%02u", (unsigned)(s / 3600u), (unsigned)((s / 60u) % 60u),
+             (unsigned)(s % 60u));
 }
 
 /* ---- radio session ---- */
@@ -843,6 +924,14 @@ static void sg_rx_fix_raw_ptrs(void) {
 static uint32_t sg_rx_listen_freq(void) {
     if(s_hop_mode > 0) return k_hopper_freqs[s_hop_idx % SG_RX_HOPPER_COUNT];
     return sg_rx_frequency();
+}
+
+static void sg_rx_receiver_reset(void) {
+    /* subghz_receiver_reset(): every decoder back to its reset step. */
+    triada_static_rx_reset(&s_rx_static);
+    s_rx_win_count = 0;
+    s_rx_win_new = false;
+    if(s_rx_binraw) triada_binraw_decoder_reset(s_rx_binraw);
 }
 
 static bool sg_rx_begin_listen(void) {
@@ -856,11 +945,18 @@ static bool sg_rx_begin_listen(void) {
     }
     triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)s_rx_preset);
     s_rx_freq_hz = f;
-    s_rx_buf_count = 0;
-    s_rx_last_data_ms = triada_board_millis();
+    triada_sg_worker_init(&s_rx_worker);
+    triada_static_rx_init(&s_rx_static);
+    s_rx_win_count = 0;
+    s_rx_win_new = false;
+    s_rx_first_run = true;
+    s_rx_next_level = 0;
+    s_rx_last_edge_ms = 0;
+    s_rx_last_eval_ms = 0;
+    if(s_bin_raw_enabled && s_rx_binraw) triada_binraw_decoder_init(s_rx_binraw);
     s_rx_last_poll_ms = 0;
     s_rx_last_rssi_ms = 0;
-    s_rx_peak_dbm = -120;
+    s_rx_peak_dbm = -127;
     s_rx_hop_stay_until = triada_board_millis() + 250u;
     s_rx_recording = triada_subghz_record_start(&s_dev, f);
     return s_rx_recording;
@@ -872,15 +968,13 @@ static void sg_rx_end_listen(void) {
         triada_subghz_record_stop(&s_dev);
         s_rx_recording = false;
     }
-    s_rx_buf_count = 0;
 }
 
 /* Called when a child screen (config / signal info) returns to the receiver. */
 static void sg_rx_resume(void) {
     if(!s_dev_ready) return;
     s_rx_recording = false;
-    s_rx_buf_count = 0;
-    s_rx_last_data_ms = triada_board_millis();
+    s_rx_enabled = false;
     s_rx_last_poll_ms = 0;
     s_rx_last_rssi_ms = 0;
     s_rx_last_hop_ms = 0;
@@ -888,7 +982,7 @@ static void sg_rx_resume(void) {
     sg_rx_begin_listen();
 }
 
-/* ---- .sub writing (shared with Read RAW) ---- */
+/* ---- .sub writing (shared with Saved browser) ---- */
 
 static bool sg_ends_sub(const char* s);
 static void sg_sanitize_name(char* dst, size_t cap, const char* src);
@@ -974,7 +1068,7 @@ static void sg_save_prompt(TriadaUi* ui, triada_subghz_signal_t* sig, const char
     ui_text_input(ui, "Save as (.sub)", initial, false, 24, sg_save_done, sig);
 }
 
-/* ---- signal capture -> history ---- */
+/* ---- signal formatting / history ---- */
 
 /* Format a decoded key as 0x... with just enough hex digits for bit_count
  * (up to 64 bits). Shared by the receiver list, item card and analyzer. */
@@ -985,213 +1079,292 @@ static void sg_fmt_key(char* out, size_t cap, uint64_t key, uint8_t bits) {
     snprintf(out, cap, "0x%0*llX", width, (unsigned long long)key);
 }
 
-static void sg_rx_add_item(const uint16_t* buf, size_t n, const triada_subghz_analysis_t* an) {
-    if(s_rx_item_count >= SG_RX_HISTORY_MAX) {
-        memset(&s_rx_items[SG_RX_HISTORY_MAX - 1], 0, sizeof(s_rx_items[0]));
-    } else {
-        s_rx_item_count++;
+static void sg_rx_item_clear(sg_rx_item_t* it) {
+    if(!it) return;
+    if(it->raw_buf) {
+        free(it->raw_buf);
+        it->raw_buf = NULL;
     }
-    memmove(&s_rx_items[1], &s_rx_items[0],
-            sizeof(sg_rx_item_t) * (size_t)(s_rx_item_count - 1));
-    sg_rx_item_t* it = &s_rx_items[0];
     memset(it, 0, sizeof(*it));
-    it->used = true;
-    snprintf(it->protocol, sizeof(it->protocol), "%s", an->protocol);
-    it->key = an->key_wide ? an->key64 : (uint64_t)an->key;
-    it->bits = an->bit_count;
-    it->te_us = an->te_us;
-    it->repeats = an->repeats ? an->repeats : 1u;
-    it->inverted = an->inverted;
-    it->has_key = an->valid && an->protocol[0] != '\0' && strcmp(an->protocol, "RAW") != 0;
-    it->freq_hz = s_rx_freq_hz ? s_rx_freq_hz : sg_rx_frequency();
-    const time_t now_s = time(NULL);
-    it->epoch = (now_s > 1577836800) ? (uint32_t)now_s : 0;
+}
 
-    /* Only protocols with a built-in frame builder / .sub serializer keep
-     * the parsed key; every other decoded protocol (Holtek, Somfy, ...) is
-     * stored as a raw capture so Send and Save .sub still work. */
-    const bool is_parsed = an->bit_count >= 8u && !an->inverted &&
-                           triada_subghz_protocol_static(an->protocol);
+static void sg_rx_history_clear(void) {
+    for(int i = 0; i < s_rx_item_count; i++) sg_rx_item_clear(&s_rx_items[i]);
+    s_rx_item_count = 0;
+    s_rx_sel = 0;
+    s_rx_top = 0;
+    s_rx_has_hash = false;
+    s_rx_memory_full = false;
+}
+
+static void sg_rx_history_remove(int idx) {
+    if(idx < 0 || idx >= s_rx_item_count) return;
+    sg_rx_item_clear(&s_rx_items[idx]);
+    for(int i = idx; i < s_rx_item_count - 1; i++) {
+        s_rx_items[i] = s_rx_items[i + 1];
+    }
+    s_rx_item_count--;
+    memset(&s_rx_items[s_rx_item_count], 0, sizeof(s_rx_items[0]));
+    if(s_rx_sel >= s_rx_item_count) s_rx_sel = s_rx_item_count > 0 ? s_rx_item_count - 1 : 0;
+    if(s_rx_sel < 0) s_rx_sel = 0;
+    if(s_rx_sel < s_rx_top) s_rx_top = s_rx_sel;
+    s_rx_memory_full = false;
+}
+
+/* subghz_history_add_to_history(): hash dedupe inside 500 ms, 55-entry limit,
+ * optional auto-delete of the oldest signal. Takes ownership of it->raw_buf. */
+static bool sg_rx_history_add(sg_rx_item_t* it, uint32_t now_ms) {
+    const uint16_t hash = sg_proto_hash(it->protocol, it->key, it->bits);
+    if(s_rx_has_hash && hash == s_rx_last_hash && (now_ms - s_rx_last_hash_ms) < SG_RX_DUPE_MS) {
+        s_rx_last_hash_ms = now_ms; /* the duplicate refreshes the window */
+        sg_rx_item_clear(it);
+        return false;
+    }
+    s_rx_last_hash = hash;
+    s_rx_last_hash_ms = now_ms;
+    s_rx_has_hash = true;
+    if(s_rx_item_count >= SG_RX_HISTORY_MAX) {
+        if(!s_delete_old) {
+            s_rx_memory_full = true;
+            sg_rx_item_clear(it);
+            return false;
+        }
+        sg_rx_history_remove(0);
+    }
+    it->used = true;
+    it->epoch = sg_epoch_now();
+    it->freq_hz = it->freq_hz ? it->freq_hz : (s_rx_freq_hz ? s_rx_freq_hz : sg_rx_frequency());
+    it->repeats = it->repeats ? it->repeats : 1u;
+    s_rx_items[s_rx_item_count++] = *it;
+    memset(it, 0, sizeof(*it)); /* ownership moved */
+    s_rx_sel = s_rx_item_count - 1;
+    s_rx_added_any = true;
+    s_rx_flash_ms = triada_board_millis();
+    s_rx_show_time_ms = s_rx_flash_ms + 1500u; /* show time of the new signal */
+    s_rx_last_hash_ms = now_ms;
+    ESP_LOGI("SubGhzApp", "rx: %s %ub key=0x%llX te=%u x%u @%lu Hz%s", s_rx_items[s_rx_sel].protocol,
+             (unsigned)s_rx_items[s_rx_sel].bits, (unsigned long long)s_rx_items[s_rx_sel].key,
+             (unsigned)s_rx_items[s_rx_sel].te_us, (unsigned)s_rx_items[s_rx_sel].repeats,
+             (unsigned long)s_rx_items[s_rx_sel].freq_hz,
+             s_rx_items[s_rx_sel].is_raw ? " (raw)" : "");
+    return true;
+}
+
+static bool sg_rx_sig_bits_ok(const char* proto, uint8_t bits) {
+    if(strcmp(proto, "Princeton") == 0) return bits >= 1u && bits <= 32u;
+    if(strcmp(proto, "CAME") == 0) return bits == 12u || bits == 24u;
+    if(strcmp(proto, "Nice FLO") == 0) return bits >= 12u && bits <= 24u;
+    if(strcmp(proto, "GateTX") == 0) return bits == 24u;
+    if(strcmp(proto, "Linear") == 0) return bits == 10u;
+    return false;
+}
+
+/* Fill frequency/preset defaults shared by all item kinds. */
+static void sg_rx_item_base(sg_rx_item_t* it, const char* proto, uint8_t type, uint64_t key,
+                            uint8_t bits, uint16_t te_us) {
+    memset(it, 0, sizeof(*it));
+    snprintf(it->protocol, sizeof(it->protocol), "%s", proto);
+    it->type = type;
+    it->key = key;
+    it->bits = bits;
+    it->te_us = te_us;
+    it->freq_hz = s_rx_freq_hz ? s_rx_freq_hz : sg_rx_frequency();
     triada_subghz_signal_init(&it->sig);
     it->sig.frequency = it->freq_hz;
     it->sig.preset = s_rx_preset;
-    if(is_parsed) {
-        it->is_raw = false;
-        snprintf(it->sig.protocol, sizeof(it->sig.protocol), "%s", an->protocol);
-        it->sig.key = (uint32_t)(it->key & 0xFFFFFFFFu);
-        it->sig.bit = an->bit_count;
-        it->sig.te = an->te_us;
+}
+
+/* A streaming static decoder (Princeton / CAME / Nice FLO / GateTX / Linear)
+ * completed a frame. */
+static void sg_rx_handle_static(const triada_static_frame_t* fr, uint32_t now_ms) {
+    if(sg_rx_ignored(fr->protocol)) return; /* ignored: no add, no reset */
+    sg_rx_item_t it;
+    sg_rx_item_base(&it, fr->protocol, SG_RXT_STATIC, fr->key, fr->bit_count, fr->te_us);
+    it.has_key = true;
+    it.key = fr->key;
+    if(sg_rx_sig_bits_ok(fr->protocol, fr->bit_count)) {
+        it.is_raw = false;
+        snprintf(it.sig.protocol, sizeof(it.sig.protocol), "%s", fr->protocol);
+        it.sig.key = (uint32_t)(fr->key & 0xFFFFFFFFu);
+        it.sig.bit = fr->bit_count;
+        it.sig.te = fr->te_us;
     } else {
-        it->is_raw = true;
-        size_t m = n > SG_RX_CAPTURE_MAX ? SG_RX_CAPTURE_MAX : n;
-        memcpy(it->raw_buf, buf, m * sizeof(uint16_t));
-        it->raw_count = m;
-        snprintf(it->sig.protocol, sizeof(it->sig.protocol), "RAW");
-        it->sig.raw = true;
-        it->sig.raw_data = it->raw_buf;
-        it->sig.raw_count = m;
-        it->sig.raw_first_level = 0;
+        /* decoded but outside the built-in .sub frame builders (e.g. CAME
+         * 18/25/42-bit Airforce/Prastel): shown with key, cannot be replayed */
+        it.is_raw = true;
     }
-    s_rx_sel = 0;
-    s_rx_top = 0;
-    s_rx_flash_ms = triada_board_millis();
-    sg_rx_fix_raw_ptrs();
-    ESP_LOGI("SubGhzApp", "rx: %s %ub key=0x%llX te=%u x%u @%lu Hz%s", it->protocol,
-             (unsigned)it->bits, (unsigned long long)it->key, (unsigned)it->te_us,
-             (unsigned)it->repeats, (unsigned long)it->freq_hz, it->is_raw ? " (raw)" : "");
+    (void)sg_rx_history_add(&it, now_ms);
+    sg_rx_receiver_reset();
 }
 
-static void sg_rx_weather_probe_cb(const triada_weather_reading_t* r, void* ctx) {
-    bool* found = (bool*)ctx;
-    /* Only a checksum-valid sensor frame that actually carries a measurement
-     * marks the capture as weather traffic (guards against loose false
-     * positives stealing ordinary remotes from the receiver list). */
-    if(r && found && (r->has_temp || r->has_humidity)) *found = true;
-}
-
-/* Raw OOK captures start with the idle LOW gap, but tolerate the opposite
- * parity too: try level 0 first and fall back to level 1. */
-static size_t sg_weather_decode_auto(const uint16_t* buf, size_t n, triada_weather_cb_t cb,
-                                     void* ctx) {
-    size_t got = triada_weather_decode(buf, n, 0, cb, ctx);
-    if(got == 0) got = triada_weather_decode(buf, n, 1, cb, ctx);
-    return got;
-}
-
-static bool sg_rx_is_weather(const uint16_t* buf, size_t n) {
-    /* Fast reject: no weather decoder produced any frame at all. */
-    if(sg_weather_decode_auto(buf, n, NULL, NULL) == 0) return false;
-    bool found = false;
-    (void)sg_weather_decode_auto(buf, n, sg_rx_weather_probe_cb, &found);
-    return found;
-}
-
-/* Momentum's Bin RAW classifier works on signed durations (+HIGH / -LOW). */
-static size_t sg_rx_make_signed(const uint16_t* buf, size_t n, int invert) {
-    size_t start = 0;
-    if(n > 1u && buf[0] >= 20000u) start = 1u; /* drop the leading idle gap */
-    size_t m = 0;
-    for(size_t i = start; i < n && m < SG_RX_CAPTURE_MAX; i++) {
-        const int32_t d = (int32_t)buf[i];
-        if(d == 0) continue;
-        int high = (int)(i & 1u);
-        if(invert) high = !high;
-        s_binraw_scratch[m++] = high ? d : -d;
-    }
-    return m;
-}
-
-/* Same burst re-evaluated right after the previous one (e.g. one long press
- * split by a pause): don't duplicate the Bin RAW row. */
-static bool sg_rx_raw_is_duplicate(const uint16_t* buf, size_t n, uint32_t now_ms) {
-    if(s_rx_item_count <= 0) return false;
-    const sg_rx_item_t* top = &s_rx_items[0];
-    if(!top->is_raw) return false;
-    if((now_ms - s_rx_flash_ms) > 1500u) return false;
-    if(n * 5u < top->raw_count * 4u || n * 4u > top->raw_count * 5u) return false;
-    const size_t m = n < top->raw_count ? n : top->raw_count;
-    if(m < 10u) return false;
-    for(size_t i = 1u; i < 13u && i < m; i++) {
-        const uint32_t a = buf[i], b = top->raw_buf[i];
-        const uint32_t mx = a > b ? a : b;
-        const uint32_t mn = a > b ? b : a;
-        if(mx - mn > mx / 4u + 40u) return false;
-    }
-    return true;
-}
-
-static void sg_rx_eval_capture(const uint16_t* buf, size_t n, uint32_t now_ms) {
-    if(n < SG_RX_MIN_PULSES || !s_dev_ready) return;
-    /* 1) Known protocols first (analyzer, both capture parities). */
-    triada_subghz_analysis_t an;
-    bool ok = triada_subghz_analyze(buf, n, 0, &an) && an.valid;
-    if(!ok) ok = triada_subghz_analyze(buf, n, 1, &an) && an.valid;
-    if(ok && an.bit_count >= 8u) {
-        sg_rx_add_item(buf, n, &an);
+/* Extended protocol pack (g1..g6) decoded a frame from the rolling window. */
+static void sg_rx_handle_extra(const triada_proto_extra_t* ex, const uint16_t* buf, size_t n,
+                               uint8_t first_level, uint32_t now_ms) {
+    if(sg_rx_ignored(ex->protocol)) {
+        sg_rx_receiver_reset();
         return;
     }
-    /* 2) Weather-sensor frames belong to the Read weather station screen. */
-    if(sg_rx_is_weather(buf, n)) return;
-    /* 3) Bin RAW (Momentum algorithm + adaptive RSSI gate), optional. */
-    if(!s_bin_raw_enabled) return;
-    if((float)s_rx_peak_dbm <= s_binraw_noise_dbm + 7.0f) return;
-    size_t m = sg_rx_make_signed(buf, n, 0);
-    triada_binraw_result_t br;
-    /* Only gap-framed repeated captures are listed: the reference classifier
-     * (like Momentum's) can pass raw noise as tiny "NoGap" garbage, so those
-     * and anything under 8 bits are rejected at the app level. */
-    bool good = (m >= 128u) && triada_binraw_check(s_binraw_scratch, m, &br) && br.valid &&
-                br.bits >= 8u && br.type != TRIADA_BINRAW_TYPE_NO_GAP;
-    if(!good) {
-        /* Capture parity may be inverted depending on where RMT started. */
-        m = sg_rx_make_signed(buf, n, 1);
-        good = (m >= 128u) && triada_binraw_check(s_binraw_scratch, m, &br) && br.valid &&
-               br.bits >= 8u && br.type != TRIADA_BINRAW_TYPE_NO_GAP;
+    sg_rx_item_t it;
+    sg_rx_item_base(&it, ex->protocol, SG_RXT_STATIC, ex->key, ex->bit_count, ex->te_us);
+    it.has_key = true;
+    it.repeats = ex->repeats ? ex->repeats : 1u;
+    it.is_raw = true;
+    if(n > 0 && buf != NULL) {
+        it.raw_buf = (uint16_t*)malloc(n * sizeof(uint16_t));
+        if(it.raw_buf) {
+            memcpy(it.raw_buf, buf, n * sizeof(uint16_t));
+            it.raw_count = n;
+            it.sig.raw = true;
+            snprintf(it.sig.protocol, sizeof(it.sig.protocol), "RAW");
+            it.sig.raw_data = it.raw_buf;
+            it.sig.raw_count = n;
+            it.sig.raw_first_level = first_level;
+        }
     }
-    if(!good) return;
-    if(sg_rx_raw_is_duplicate(buf, n, now_ms)) return;
+    (void)sg_rx_history_add(&it, now_ms);
+    sg_rx_receiver_reset();
+}
 
-    memset(&an, 0, sizeof(an));
-    an.valid = true;
-    an.bit_count = (br.bits > 255u) ? 255u : (uint8_t)br.bits;
-    an.te_us = (br.te_us > 65535u) ? 65535u : (uint16_t)br.te_us;
-    an.repeats = 1;
-    snprintf(an.protocol, sizeof(an.protocol), "RAW");
-    sg_rx_add_item(buf, n, &an);
+/* Bin RAW decoder completed a capture at an RSSI tick. */
+static void sg_rx_handle_binraw(const triada_binraw_decoder_t* d, uint32_t now_ms) {
+    const triada_binraw_detail_t* r = &d->result;
+    if(!r->valid) return;
+    /* key = first chunk, up to 64 bits MSB-first (for display) */
+    uint64_t key = 0;
+    const uint16_t kb = (r->key_bits > 64u) ? 64u : r->key_bits;
+    for(uint16_t i = 0; i < kb; i++) {
+        const uint8_t byte = r->key[i >> 3];
+        const uint8_t bit = (uint8_t)((byte >> (7u - (i & 7u))) & 1u);
+        key = (key << 1) | bit;
+    }
+    sg_rx_item_t it;
+    sg_rx_item_base(&it, "BinRAW", SG_RXT_BINRAW, key, (uint8_t)kb,
+                    (r->te_us > 65535u) ? 65535u : (uint16_t)r->te_us);
+    it.has_key = true;
+    it.is_raw = true;
+    size_t n = d->data_raw_ind;
+    if(n > SG_RX_WIN_MAX) n = SG_RX_WIN_MAX;
+    if(n > 0) {
+        it.raw_buf = (uint16_t*)malloc(n * sizeof(uint16_t));
+        if(it.raw_buf) {
+            uint8_t fl = 0;
+            for(size_t i = 0; i < n; i++) {
+                int32_t v = d->data_raw[i];
+                if(i == 0) fl = (v < 0) ? 0u : 1u;
+                if(v < 0) v = -v;
+                if(v > 65535) v = 65535;
+                it.raw_buf[i] = (uint16_t)v;
+            }
+            it.raw_count = n;
+            it.sig.raw = true;
+            snprintf(it.sig.protocol, sizeof(it.sig.protocol), "RAW");
+            it.sig.raw_data = it.raw_buf;
+            it.sig.raw_count = n;
+            it.sig.raw_first_level = fl;
+        }
+    }
+    (void)sg_rx_history_add(&it, now_ms);
+    sg_rx_receiver_reset();
+}
+
+/* Feed one filtered (worker output) edge through the streaming decoders. */
+static void sg_rx_stream_edge(const triada_sg_edge_t* e, uint32_t now_ms) {
+    if(s_bin_raw_enabled && s_rx_binraw) {
+        triada_binraw_decoder_feed(s_rx_binraw, e->level, e->duration);
+    }
+    triada_static_event_t ev;
+    if(triada_static_rx_feed(&s_rx_static, e->level, e->duration, &ev) != 0u) {
+        /* Registry order: GateTX, Nice FLO, CAME, Princeton, Linear. */
+        for(int id = 0; id < (int)TRIADA_STATIC_COUNT; id++) {
+            if(ev.fired_mask & (1u << id)) {
+                if(!sg_rx_ignored(ev.frames[id].protocol)) {
+                    sg_rx_handle_static(&ev.frames[id], now_ms);
+                    return; /* receiver was reset; this edge is consumed */
+                }
+            }
+        }
+        /* all fired protocols are ignored: nothing added, receiver not reset */
+    }
+    /* append to the rolling window used by the extended protocol pack */
+    if(s_rx_win_count >= SG_RX_WIN_MAX) {
+        const size_t drop = SG_RX_WIN_MAX / 2u; /* even: parity preserved */
+        memmove(s_rx_win, s_rx_win + drop, (s_rx_win_count - drop) * sizeof(uint16_t));
+        s_rx_win_count -= drop;
+        s_rx_win_first_level ^= (uint8_t)(drop & 1u);
+    }
+    if(s_rx_win_count == 0u) s_rx_win_first_level = e->level;
+    s_rx_win[s_rx_win_count++] =
+        (e->duration > 65535u) ? 65535u : (uint16_t)e->duration;
+    s_rx_win_new = true;
+}
+
+/* Turn drained RMT runs into worker-filtered edges. */
+static void sg_rx_process_runs(const uint16_t* runs, size_t n, uint32_t now_ms) {
+    if(n == 0) return;
+    if(s_rx_first_run) {
+        s_rx_next_level = s_dev.rec_first_level & 1u;
+        s_rx_first_run = false;
+    }
+    for(size_t i = 0; i < n; i++) {
+        const uint8_t lvl = s_rx_next_level;
+        s_rx_next_level ^= 1u;
+        triada_sg_edge_t ed;
+        if(triada_sg_worker_feed(&s_rx_worker, lvl, runs[i], &ed)) sg_rx_stream_edge(&ed, now_ms);
+    }
+}
+
+/* Evaluate the extended protocol pack over the rolling window (plus the
+ * currently pending LOW run, like a capture that ends on the idle gap). */
+static void sg_rx_eval_window(uint32_t now_ms) {
+    size_t n = s_rx_win_count;
+    if(n < 20u) return;
+    memcpy(s_rx_eval, s_rx_win, n * sizeof(uint16_t));
+    if(s_dev.rec_run_active && s_dev.rec_run_level == 0u && s_dev.rec_run_us > 0u &&
+       n < (size_t)(SG_RX_WIN_MAX + 1)) {
+        s_rx_eval[n++] =
+            (uint16_t)((s_dev.rec_run_us > 65535u) ? 65535u : s_dev.rec_run_us);
+    }
+    triada_proto_extra_t ex;
+    if(triada_proto_extra_analyze(s_rx_eval, n, s_rx_win_first_level, &ex) && ex.valid) {
+        sg_rx_handle_extra(&ex, s_rx_eval, n, s_rx_win_first_level, now_ms);
+    }
 }
 
 static bool sg_rx_poll_capture(uint32_t now_ms) {
-    /* One poll pass over the RMT capture; returns true when a signal was
-     * evaluated (history may have a new entry). */
     if(!s_rx_recording) return false;
-    bool ovf = false;
-    /* Keep one slot free for the pending trailing LOW run (see below). */
-    size_t room = (s_rx_buf_count < (SG_RX_CAPTURE_MAX - 1u))
-                      ? (SG_RX_CAPTURE_MAX - 1u - s_rx_buf_count)
-                      : 0u;
-    if(room > 0) {
-        size_t n = triada_subghz_record_poll(&s_dev, s_rx_buf + s_rx_buf_count, room, &ovf);
+    bool need = false;
+    uint16_t tmp[64];
+    for(int guard = 0; guard < 32; guard++) {
+        bool ovf = false;
+        const size_t n =
+            triada_subghz_record_poll(&s_dev, tmp, sizeof(tmp) / sizeof(tmp[0]), &ovf);
         if(n > 0) {
-            s_rx_buf_count += n;
-            s_rx_last_data_ms = now_ms;
+            s_rx_last_edge_ms = now_ms;
+            sg_rx_process_runs(tmp, n, now_ms);
+            need = true;
         }
-    } else {
-        uint16_t junk[16];
-        (void)triada_subghz_record_poll(&s_dev, junk, sizeof(junk) / sizeof(junk[0]), &ovf);
-        ovf = true;
-    }
-    /* Sample RSSI on every 10 ms capture poll so short bursts update the
-     * peak reliably (the 100 ms UI poll alone can miss them and the Bin RAW
-     * gate then rejects real signals). */
-    int8_t pk_dbm = -120;
-    if(triada_subghz_read_rssi(&s_dev, &pk_dbm) && pk_dbm > s_rx_peak_dbm) {
-        s_rx_peak_dbm = pk_dbm;
-    }
-    const bool full = (s_rx_buf_count >= (SG_RX_CAPTURE_MAX - 1u));
-    const bool quiet = (s_rx_buf_count >= SG_RX_MIN_PULSES) &&
-                       ((now_ms - s_rx_last_data_ms) >= SG_RX_QUIET_MS);
-    if(!full && !quiet && !ovf) return false;
-    if(s_rx_buf_count > 0) {
-        /* rec_feed() pushes the previous run only when the level changes, so
-         * the ring ends on the last HIGH pulse and the trailing LOW gap is
-         * still pending in rec_run_us. Append it so gap-terminated frames
-         * (Holtek, Marantec, ...) finalize exactly like on the air. */
-        size_t n = s_rx_buf_count;
-        if(s_dev.rec_run_active && s_dev.rec_run_level == 0u && s_dev.rec_run_us > 0u &&
-           n < SG_RX_CAPTURE_MAX) {
-            const uint32_t gap = (s_dev.rec_run_us > 65535u) ? 65535u : s_dev.rec_run_us;
-            s_rx_buf[n++] = (uint16_t)gap;
+        if(ovf) {
+            /* stream overrun: subghz_worker overrun callback resets receiver */
+            sg_rx_receiver_reset();
         }
-        sg_rx_eval_capture(s_rx_buf, n, now_ms);
+        if(n == 0) break;
     }
-    s_rx_buf_count = 0;
-    s_rx_last_data_ms = now_ms;
-    s_rx_peak_dbm = -127;
-    return true;
+    /* extended decoders: on new edges, or while the pending idle gap after the
+     * last edge keeps growing (gap-terminated frames finalize) */
+    if(s_rx_win_count >= 20u) {
+        const bool recent = (now_ms - s_rx_last_edge_ms) <= 600u;
+        if(s_rx_win_new || (recent && (now_ms - s_rx_last_eval_ms) >= SG_RX_EVAL_MIN_MS)) {
+            s_rx_last_eval_ms = now_ms;
+            s_rx_win_new = false;
+            sg_rx_eval_window(now_ms);
+            need = true;
+        }
+    }
+    return need;
 }
 
 static int sg_rssi_poll(uint32_t now_ms) {
-    if(s_rx_last_rssi_ms != 0 && (now_ms - s_rx_last_rssi_ms) < 100u) return 0;
+    if(s_rx_last_rssi_ms != 0 && (now_ms - s_rx_last_rssi_ms) < SG_RX_RSSI_MS) return 0;
     s_rx_last_rssi_ms = now_ms;
     int8_t dbm = -120;
     if(!triada_subghz_read_rssi(&s_dev, &dbm)) return 0;
@@ -1201,10 +1374,12 @@ static int sg_rssi_poll(uint32_t now_ms) {
         changed = 1;
     }
     if(dbm > s_rx_peak_dbm) s_rx_peak_dbm = dbm;
-    /* Adaptive noise floor while no capture is in progress (like Momentum's
-     * Bin RAW decoder, which tracks the ambient RSSI when idle). */
-    if(s_rx_buf_count == 0 && !(s_hop_mode > 0)) {
-        s_binraw_noise_dbm += ((float)dbm - s_binraw_noise_dbm) * 0.2f;
+    /* Scene tick: subghz_protocol_decoder_bin_raw_data_input_rssi(rssi). */
+    if(s_rx_enabled && s_rx_recording && s_bin_raw_enabled && s_rx_binraw) {
+        if(triada_binraw_decoder_rssi(s_rx_binraw, (float)dbm)) {
+            sg_rx_handle_binraw(s_rx_binraw, now_ms);
+            changed = 1;
+        }
     }
     return changed;
 }
@@ -1218,7 +1393,8 @@ static void sg_rx_play_item(TriadaUi* ui, int idx) {
         triada_subghz_record_stop(&s_dev);
         s_rx_recording = false;
     }
-    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)it->sig.preset);
+    if(it->sig.frequency == 0) it->sig.frequency = it->freq_hz;
+    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)(it->sig.preset ? it->sig.preset : s_rx_preset));
     const uint8_t rep = sg_repeats();
     const bool ok = sg_replay_signal(&it->sig, rep);
     if(ok) {
@@ -1229,8 +1405,6 @@ static void sg_rx_play_item(TriadaUi* ui, int idx) {
         triada_ui_toast(ui, "Send failed");
     }
     if(s_rx_enabled) {
-        s_rx_buf_count = 0;
-        s_rx_last_data_ms = triada_board_millis();
         s_rx_last_poll_ms = 0;
         s_rx_last_rssi_ms = 0;
         s_rx_peak_dbm = -127;
@@ -1240,15 +1414,18 @@ static void sg_rx_play_item(TriadaUi* ui, int idx) {
 
 static void sg_rx_delete_item(TriadaUi* ui, int idx) {
     if(idx < 0 || idx >= s_rx_item_count) return;
-    for(int i = idx; i < s_rx_item_count - 1; i++) {
-        s_rx_items[i] = s_rx_items[i + 1];
-    }
-    s_rx_item_count--;
-    memset(&s_rx_items[s_rx_item_count], 0, sizeof(s_rx_items[0]));
-    if(s_rx_sel >= s_rx_item_count) s_rx_sel = s_rx_item_count > 0 ? s_rx_item_count - 1 : 0;
-    if(s_rx_sel < 0) s_rx_sel = 0;
-    sg_rx_fix_raw_ptrs();
+    sg_rx_history_remove(idx);
+    if(s_rx_item_count == 0) s_rx_added_any = false;
+    s_rx_show_time_ms = 0;
     triada_ui_toast(ui, "Deleted");
+}
+
+/* Weather decode helper shared with the Read weather station screen. */
+static size_t sg_weather_decode_auto(const uint16_t* buf, size_t n, triada_weather_cb_t cb,
+                                     void* ctx) {
+    size_t got = triada_weather_decode(buf, n, 0, cb, ctx);
+    if(got == 0) got = triada_weather_decode(buf, n, 1, cb, ctx);
+    return got;
 }
 
 /* ---- frequency selection helpers ---- */
@@ -1309,10 +1486,11 @@ static bool sg_parse_mhz(const char* text, uint32_t* out_hz) {
     return true;
 }
 
-/* ---- strip (frequency / modulation / RSSI), shared by receiver screens ---- */
+/* ---- strip (frequency / modulation / badge / RSSI), shared by screens ---- */
 
-static void sg_strip_draw(TriadaCanvas* c, const TriadaTheme* th, TriadaRect r, uint32_t freq_hz,
-                          uint8_t preset, int8_t rssi_dbm) {
+static void sg_strip_draw_ex(TriadaCanvas* c, const TriadaTheme* th, TriadaRect r, uint32_t freq_hz,
+                             uint8_t preset, int8_t rssi_dbm, const char* badge,
+                             uint16_t badge_color) {
     const int y = r.y + 2;
     char fbuf[24];
     snprintf(fbuf, sizeof(fbuf), "%.3f MHz", (double)freq_hz / 1000000.0);
@@ -1331,19 +1509,32 @@ static void sg_strip_draw(TriadaCanvas* c, const TriadaTheme* th, TriadaRect r, 
     const int rw = gfx_text_width(rtxt, th->font_text);
     const int rx = TRIADA_SCREEN_W - 8 - rw;
     gfx_text(c, rx, y + 2, rtxt, th->font_text, th->dim);
-    int bx = mx + mw + 12 + 8;
-    int bw = rx - 6 - bx;
-    if(bw > 96) bw = 96;
-    if(bw < 12) bw = 12;
-    gfx_fill_round_rect(c, bx, y + 6, bw, 7, 3, th->border);
-    int lvl = ((int)rssi_dbm + 100) * bw / 70;
+    int bx = mx + mw + 12 + 6;
+    if(badge && badge[0]) {
+        const int bw = gfx_text_width(badge, th->font_text);
+        int tx = (bx + rx) / 2 - bw / 2;
+        if(tx < bx) tx = bx;
+        if(tx + bw > rx - 4) tx = rx - 4 - bw;
+        gfx_text(c, tx, y + 2, badge, th->font_text, badge_color);
+        bx = tx + bw + 4;
+    }
+    int barw = rx - 6 - bx;
+    if(barw > 96) barw = 96;
+    if(barw < 12) barw = 12;
+    gfx_fill_round_rect(c, bx, y + 6, barw, 7, 3, th->border);
+    int lvl = ((int)rssi_dbm + 100) * barw / 70;
     if(lvl < 0) lvl = 0;
-    if(lvl > bw) lvl = bw;
+    if(lvl > barw) lvl = barw;
     if(lvl > 2) {
         uint16_t col = (rssi_dbm > -55) ? th->green : (rssi_dbm > -75 ? th->yellow : th->accent);
         gfx_fill_round_rect(c, bx, y + 6, lvl, 7, 3, col);
     }
     gfx_hline(c, 8, y + 24, TRIADA_SCREEN_W - 16, th->border);
+}
+
+static void sg_strip_draw(TriadaCanvas* c, const TriadaTheme* th, TriadaRect r, uint32_t freq_hz,
+                          uint8_t preset, int8_t rssi_dbm) {
+    sg_strip_draw_ex(c, th, r, freq_hz, preset, rssi_dbm, NULL, th->dim);
 }
 
 /* ---- receiver screen ---- */
@@ -1352,17 +1543,22 @@ static void sg_read_enter(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     sg_ensure();
     if(!s_dev_ready) return;
+    /* subghz_scene_receiver_on_enter(): entering from Start resets history */
+    sg_rx_history_clear();
+    s_rx_added_any = false;
+    s_rx_memory_full = false;
+    s_rx_has_hash = false;
+    s_rx_rssi_dbm = -120;
+    s_rx_peak_dbm = -127;
+    s_rx_anim_ms = 0;
+    s_rx_show_time_ms = 0;
+    if(s_hop_mode > 0) s_hop_idx = sg_hop_index_for_freq(sg_rx_frequency());
     s_rx_recording = false;
-    s_rx_buf_count = 0;
-    s_rx_last_data_ms = triada_board_millis();
+    s_rx_enabled = false;
     s_rx_last_poll_ms = 0;
     s_rx_last_rssi_ms = 0;
     s_rx_last_hop_ms = 0;
     s_rx_hop_stay_until = 0;
-    s_rx_anim_ms = 0;
-    s_rx_rssi_dbm = -120;
-    s_rx_peak_dbm = -127;
-    if(s_hop_mode > 0) s_hop_idx = sg_hop_index_for_freq(sg_rx_frequency());
     sg_rx_begin_listen();
     ui->dirty = true;
 }
@@ -1375,6 +1571,12 @@ static void sg_read_exit(TriadaScreen* scr, TriadaUi* ui) {
         triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
         triada_subghz_set_band(&s_dev, s_band);
     }
+}
+
+/* "Exit to Sub-GHz Menu? All unsaved data will be lost!" -> exit */
+static void sg_read_exit_confirm(TriadaUi* ui, void* ctx) {
+    (void)ctx;
+    ui_pop(ui); /* Read screen exit: stop RX, restore preset */
 }
 
 static bool sg_read_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
@@ -1403,8 +1605,6 @@ static bool sg_read_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
                     triada_subghz_record_stop(&s_dev);
                     s_rx_recording = false;
                 }
-                s_rx_buf_count = 0;
-                s_rx_last_data_ms = now_ms;
                 s_rx_last_poll_ms = 0;
                 s_rx_last_rssi_ms = 0;
                 s_rx_peak_dbm = -127;
@@ -1434,9 +1634,11 @@ static void sg_rx_open_config(TriadaUi* ui, bool for_raw) {
 static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
     (void)scr;
     if(!s_dev_ready) return false;
+    const uint32_t now = triada_board_millis();
     if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
         if(s_rx_item_count > 0 && s_rx_sel > 0) {
             s_rx_sel--;
+            s_rx_show_time_ms = now + 1500u;
             ui->dirty = true;
         }
         return true;
@@ -1444,44 +1646,37 @@ static bool sg_read_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
     if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
         if(s_rx_item_count > 0 && s_rx_sel < s_rx_item_count - 1) {
             s_rx_sel++;
+            s_rx_show_time_ms = now + 1500u;
             ui->dirty = true;
         }
         return true;
     }
     if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
-        sg_rx_open_config(ui, false);
-        return true;
-    }
-    if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
-        /* Quick AM650 <-> AM270 toggle. */
-        s_rx_preset = (s_rx_preset == TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC)
-                          ? TRIADA_SUBGHZ_PRESET_OOK_270_ASYNC
-                          : TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC;
-        if(s_rx_enabled) {
-            if(s_rx_recording) {
-                triada_subghz_record_stop(&s_dev);
-                s_rx_recording = false;
-            }
-            s_rx_buf_count = 0;
-            s_rx_last_data_ms = triada_board_millis();
-            s_rx_last_poll_ms = 0;
-            s_rx_last_rssi_ms = 0;
-            s_rx_peak_dbm = -127;
-            sg_rx_begin_listen();
-        }
-        ui->dirty = true;
-        return true;
-    }
-    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+        /* Momentum: Left = Config */
         sg_rx_open_config(ui, false);
         return true;
     }
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        /* Info card (receiver_info) */
+        if(s_rx_item_count > 0) ui_push(ui, sg_item_screen(), +1);
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+        /* Momentum: Right long = delete selected item */
         if(s_rx_item_count > 0) {
-            sg_rx_end_listen();
-            ui_push(ui, sg_item_screen(), +1);
+            sg_rx_delete_item(ui, s_rx_sel);
+            ui->dirty = true;
         }
         return true;
+    }
+    if(key == TRIADA_KEY_BACK) {
+        if(s_rx_added_any) {
+            /* subghz_scene_need_saving: Exit to Sub-GHz Menu? */
+            ui_confirm(ui, "Exit to Sub-GHz Menu?", "All unsaved data will be lost!", "exit",
+                       sg_read_exit_confirm, NULL);
+            return true;
+        }
+        return false; /* pop back to the Sub-GHz menu */
     }
     return false;
 }
@@ -1497,7 +1692,17 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         return;
     }
     const uint32_t active_freq = s_rx_freq_hz ? s_rx_freq_hz : sg_rx_listen_freq();
-    sg_strip_draw(c, th, r, active_freq, s_rx_preset, s_rx_rssi_dbm);
+    /* status bar badge: history fill "NN/55" + H (hopping) / B (Bin RAW) */
+    char badge[16];
+    uint16_t badge_col = th->dim;
+    if(s_rx_memory_full) {
+        snprintf(badge, sizeof(badge), "FULL");
+        badge_col = th->red;
+    } else {
+        snprintf(badge, sizeof(badge), "%02d/%02d%s%s", s_rx_item_count, SG_RX_HISTORY_MAX,
+                 s_hop_mode > 0 ? " H" : "", s_bin_raw_enabled ? " B" : "");
+    }
+    sg_strip_draw_ex(c, th, r, active_freq, s_rx_preset, s_rx_rssi_dbm, badge, badge_col);
 
     const int list_y = r.y + 31;
     int rows = (r.y + r.h - list_y) / th->row_h;
@@ -1512,18 +1717,13 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         static const char* const dots[4] = {"", ".", "..", "..."};
         gfx_text(c, (TRIADA_SCREEN_W - hw) / 2 + hw - 10, cy, dots[phase], th->font_title,
                  th->accent_hi);
-        const char* l2 = "Press a remote button near the device";
-        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l2, th->font_text)) / 2, cy + 26, l2, th->font_text,
-                 th->dim);
-        const char* l3 = "Hold SEL: frequency / modulation / Bin RAW";
-        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l3, th->font_text)) / 2, cy + 42, l3, th->font_text,
-                 th->muted);
-        if(s_hop_mode > 0) {
-            char hb[40];
-            snprintf(hb, sizeof(hb), "Hopping ON (stay %.0f dBm)", (double)sg_hop_stay_threshold());
-            gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(hb, th->font_text)) / 2, cy + 58, hb,
-                     th->font_text, th->green);
-        } else if(s_bin_raw_enabled) {
+        const char* l2 = s_hop_mode > 0 ? "Hopper scan..." : "Fixed scan...";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l2, th->font_text)) / 2, cy + 26, l2,
+                 th->font_text, th->dim);
+        const char* l3 = "Press a remote button near the device";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l3, th->font_text)) / 2, cy + 42, l3,
+                 th->font_text, th->muted);
+        if(s_bin_raw_enabled) {
             const char* hb = "Bin RAW ON";
             gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(hb, th->font_text)) / 2, cy + 58, hb,
                      th->font_text, th->green);
@@ -1538,7 +1738,9 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     if(s_rx_top > max_top) s_rx_top = max_top;
     if(s_rx_top < 0) s_rx_top = 0;
 
-    const bool flashing = (ui_millis(ui) - s_rx_flash_ms) < 650u;
+    const uint32_t um = ui_millis(ui);
+    const bool flashing = (um - s_rx_flash_ms) < 650u;
+    const bool show_time = (int32_t)(s_rx_show_time_ms - um) > 0;
     for(int i = 0; i < rows; i++) {
         const int idx = s_rx_top + i;
         if(idx >= s_rx_item_count) break;
@@ -1546,24 +1748,25 @@ static void sg_read_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         const bool sel = (idx == s_rx_sel);
         const sg_rx_item_t* it = &s_rx_items[idx];
         if(sel) {
-            uint16_t fill = (idx == 0 && flashing) ? th->accent_hi : th->accent;
+            uint16_t fill = (idx == s_rx_item_count - 1 && flashing) ? th->accent_hi : th->accent;
             gfx_fill_round_rect(c, 8, y, TRIADA_SCREEN_W - 24, th->row_h - 1, th->radius_row, fill);
         }
-        uint16_t dotc = it->is_raw ? th->yellow : th->accent_hi;
+        uint16_t dotc = (it->type == SG_RXT_BINRAW) ? th->yellow : th->accent_hi;
         if(sel) dotc = th->text;
         gfx_fill_rect(c, 15, y + th->row_h / 2 - 2, 5, 5, dotc);
 
-        char left[32], right[24];
-        if(!it->has_key) {
-            snprintf(left, sizeof(left), "%s %u", it->protocol, (unsigned)it->raw_count);
-            snprintf(right, sizeof(right), "raw");
-        } else {
+        char left[36], right[24];
+        if(it->has_key) {
             if(it->repeats > 1)
                 snprintf(left, sizeof(left), "%s %ub x%u", it->protocol, (unsigned)it->bits,
                          (unsigned)it->repeats);
             else
                 snprintf(left, sizeof(left), "%s %ub", it->protocol, (unsigned)it->bits);
-            sg_fmt_key(right, sizeof(right), it->key, it->bits);
+            if(sel && show_time) sg_time_str(it->epoch, right, sizeof(right));
+            else sg_fmt_key(right, sizeof(right), it->key, it->bits);
+        } else {
+            snprintf(left, sizeof(left), "%s %u", it->protocol, (unsigned)it->raw_count);
+            snprintf(right, sizeof(right), "raw");
         }
         const int rw = gfx_text_width(right, th->font_text);
         gfx_text(c, TRIADA_SCREEN_W - 18 - rw, y + 1, right, th->font_text, sel ? th->text : th->dim);
@@ -1594,14 +1797,14 @@ static const TriadaScreenOps k_sg_read_ops = {
 static TriadaScreen k_sg_read = {
     .ops = &k_sg_read_ops,
     .title = "Read",
-    .hints = "hold SEL config  SEL info  hold UP back",
+    .hints = "LEFT config  SEL info  hold SEL delete  hold UP back",
 };
 
 static TriadaScreen* sg_read_screen(void) {
     return &k_sg_read;
 }
 
-/* ---- signal info screen: Send / Save .sub / Delete ---- */
+/* ---- signal info screen: Send / Save .sub / Delete (receiver_info) ---- */
 
 enum { SG_ACT_SEND = 0, SG_ACT_SAVE, SG_ACT_DELETE, SG_ACT_COUNT };
 
@@ -1673,7 +1876,7 @@ static void sg_item_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     gfx_fill_round_rect(c, x, y, w, card_h, th->radius, th->surface);
     gfx_round_frame(c, x, y, w, card_h, th->radius, th->border);
 
-    char buf[64];
+    char buf[72];
     snprintf(buf, sizeof(buf), "%s", it->protocol);
     gfx_text(c, x + 12, y + 5, buf, th->font_text, th->accent_hi);
     snprintf(buf, sizeof(buf), "x%u", (unsigned)(it->repeats ? it->repeats : 1));
@@ -1691,11 +1894,14 @@ static void sg_item_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
     }
     if(!it->has_key) {
         snprintf(buf, sizeof(buf), "%.3f MHz   RAW capture", (double)it->freq_hz / 1000000.0);
+        gfx_text_clip(c, x + 12, ty, w - 24, buf, th->font_text, th->dim);
     } else {
-        snprintf(buf, sizeof(buf), "%ub  TE %uus  %.3f MHz", (unsigned)it->bits, (unsigned)it->te_us,
-                 (double)it->freq_hz / 1000000.0);
+        char tbuf[12];
+        sg_time_str(it->epoch, tbuf, sizeof(tbuf));
+        snprintf(buf, sizeof(buf), "%ub  TE %uus  %.3f MHz  %.8s", (unsigned)it->bits,
+                 (unsigned)it->te_us, (double)it->freq_hz / 1000000.0, tbuf);
+        gfx_text_clip(c, x + 12, ty, w - 24, buf, th->font_text, th->dim);
     }
-    gfx_text_clip(c, x + 12, ty, w - 24, buf, th->font_text, th->dim);
 
     static const char* const labels[SG_ACT_COUNT] = {"Send", "Save .sub", "Delete"};
     const int gap = 6;
@@ -1741,21 +1947,38 @@ enum {
     SG_CFG_MOD,
     SG_CFG_HOPPING,
     SG_CFG_BINRAW,
+    SG_CFG_IGN_REVERS,
+    SG_CFG_IGN_ALARMS,
+    SG_CFG_IGN_SENSORS,
+    SG_CFG_IGN_PRINCETON,
+    SG_CFG_IGN_NICEFLORS,
+    SG_CFG_DELETE_OLD,
     SG_CFG_RSSITHR,
     SG_CFG_RESET,
     SG_CFG_KIND_COUNT
 };
 
-static const uint8_t k_cfg_rx_items[] = {SG_CFG_FREQ, SG_CFG_MOD, SG_CFG_HOPPING, SG_CFG_BINRAW,
-                                         SG_CFG_RESET};
+static const uint8_t k_cfg_rx_items[] = {SG_CFG_FREQ,          SG_CFG_MOD,        SG_CFG_HOPPING,
+                                         SG_CFG_BINRAW,        SG_CFG_IGN_REVERS, SG_CFG_IGN_ALARMS,
+                                         SG_CFG_IGN_SENSORS,   SG_CFG_IGN_PRINCETON,
+                                         SG_CFG_IGN_NICEFLORS, SG_CFG_DELETE_OLD, SG_CFG_RESET};
 static const uint8_t k_cfg_raw_items[] = {SG_CFG_FREQ, SG_CFG_MOD, SG_CFG_RSSITHR};
 
 static TriadaList s_cfg_list;
 static const uint8_t* s_cfg_items = k_cfg_rx_items;
 static int s_cfg_count = (int)sizeof(k_cfg_rx_items);
 
+static void sg_rr_threshold_changed(void);
+
 static int sg_cfg_kind_at(int idx) {
     return (idx >= 0 && idx < s_cfg_count) ? (int)s_cfg_items[idx] : -1;
+}
+
+static void sg_cfg_ensure_binraw(void) {
+    if(!s_rx_binraw) {
+        s_rx_binraw = (triada_binraw_decoder_t*)calloc(1, sizeof(*s_rx_binraw));
+        if(s_rx_binraw) triada_binraw_decoder_init(s_rx_binraw);
+    }
 }
 
 static void sg_config_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -1774,7 +1997,8 @@ static void sg_config_enter(TriadaScreen* scr, TriadaUi* ui) {
 static void sg_config_exit(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     (void)ui;
-    if(!s_cfg_for_raw) sg_rx_resume();
+    if(s_cfg_for_raw) sg_rr_threshold_changed();
+    else sg_rx_resume();
 }
 
 static void sg_config_reset_defaults(void) {
@@ -1782,13 +2006,15 @@ static void sg_config_reset_defaults(void) {
     s_custom_freq_hz = 0;
     s_rx_preset = TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC;
     s_bin_raw_enabled = false;
-    s_rssi_thr_idx = 1;
+    s_rx_ignore_filter = 0;
+    s_delete_old = false;
+    s_rssi_thr_idx = 0; /* "-----" (= -90 dBm, no RSSI gating) */
     s_hop_mode = 0;
     s_hop_idx = 3;
-    s_binraw_noise_dbm = -85.0f;
 }
 
 static void sg_config_adjust(int delta) {
+    (void)delta;
     switch(sg_cfg_kind_at(s_cfg_list.sel)) {
     case SG_CFG_FREQ:
         sg_freq_cycle(delta);
@@ -1806,11 +2032,33 @@ static void sg_config_adjust(int delta) {
     }
     case SG_CFG_BINRAW:
         s_bin_raw_enabled = !s_bin_raw_enabled;
-        if(s_bin_raw_enabled) s_binraw_noise_dbm = (float)s_rx_rssi_dbm;
+        if(s_bin_raw_enabled) {
+            sg_cfg_ensure_binraw();
+            if(s_rx_binraw) triada_binraw_decoder_init(s_rx_binraw);
+        }
+        break;
+    case SG_CFG_IGN_REVERS:
+        s_rx_ignore_filter ^= SG_IGN_REVERSRB2;
+        break;
+    case SG_CFG_IGN_ALARMS:
+        s_rx_ignore_filter ^= SG_IGN_ALARMS;
+        break;
+    case SG_CFG_IGN_SENSORS:
+        s_rx_ignore_filter ^= SG_IGN_SENSORS;
+        break;
+    case SG_CFG_IGN_PRINCETON:
+        s_rx_ignore_filter ^= SG_IGN_PRINCETON;
+        break;
+    case SG_CFG_IGN_NICEFLORS:
+        s_rx_ignore_filter ^= SG_IGN_NICEFLORS;
+        break;
+    case SG_CFG_DELETE_OLD:
+        s_delete_old = !s_delete_old;
         break;
     case SG_CFG_RSSITHR:
         s_rssi_thr_idx = (uint8_t)(((int)s_rssi_thr_idx + delta + SG_RSSI_THR_COUNT) %
                                    SG_RSSI_THR_COUNT);
+        sg_rr_threshold_changed();
         break;
     default:
         break;
@@ -1876,13 +2124,41 @@ static void sg_config_row(
         snprintf(value, value_cap, "%s", sg_mod_name(s_rx_preset));
         break;
     case SG_CFG_HOPPING:
-        snprintf(label, label_cap, "Hopping");
-        if(s_hop_mode == 0) snprintf(value, value_cap, "OFF");
-        else snprintf(value, value_cap, "%.0fdBm", (double)sg_hop_stay_threshold());
+        if(s_hop_mode == 0) {
+            snprintf(label, label_cap, "Hopping");
+            snprintf(value, value_cap, "OFF");
+        } else {
+            snprintf(label, label_cap, "Hopping RSSI");
+            snprintf(value, value_cap, "%.0fdBm", (double)sg_hop_stay_threshold());
+        }
         break;
     case SG_CFG_BINRAW:
         snprintf(label, label_cap, "Bin RAW");
         snprintf(value, value_cap, "%s", s_bin_raw_enabled ? "ON" : "OFF");
+        break;
+    case SG_CFG_IGN_REVERS:
+        snprintf(label, label_cap, "Ignore ReversRB2");
+        snprintf(value, value_cap, "%s", (s_rx_ignore_filter & SG_IGN_REVERSRB2) ? "ON" : "OFF");
+        break;
+    case SG_CFG_IGN_ALARMS:
+        snprintf(label, label_cap, "Ignore Alarms");
+        snprintf(value, value_cap, "%s", (s_rx_ignore_filter & SG_IGN_ALARMS) ? "ON" : "OFF");
+        break;
+    case SG_CFG_IGN_SENSORS:
+        snprintf(label, label_cap, "Ignore Sensors");
+        snprintf(value, value_cap, "%s", (s_rx_ignore_filter & SG_IGN_SENSORS) ? "ON" : "OFF");
+        break;
+    case SG_CFG_IGN_PRINCETON:
+        snprintf(label, label_cap, "Ignore Princeton");
+        snprintf(value, value_cap, "%s", (s_rx_ignore_filter & SG_IGN_PRINCETON) ? "ON" : "OFF");
+        break;
+    case SG_CFG_IGN_NICEFLORS:
+        snprintf(label, label_cap, "Ignore Nice FloR-S");
+        snprintf(value, value_cap, "%s", (s_rx_ignore_filter & SG_IGN_NICEFLORS) ? "ON" : "OFF");
+        break;
+    case SG_CFG_DELETE_OLD:
+        snprintf(label, label_cap, "Delete old signals");
+        snprintf(value, value_cap, "%s", s_delete_old ? "ON" : "OFF");
         break;
     case SG_CFG_RSSITHR:
         snprintf(label, label_cap, "RSSI Threshold");
@@ -2037,28 +2313,106 @@ static TriadaScreen* sg_freqpick_screen(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Read RAW (Momentum-style): RSSI trace, REC/Stop, Send/Save, sample count   */
+/* Read RAW: full Momentum Read RAW mechanics                                */
+/*   - RAW file recorder (subghz/protocols/raw.c): RAW_.sub written live,    */
+/*     RAW_Data blocks of 512 signed samples (+HIGH / -LOW), durations       */
+/*     50 us .. 1 s, level-change only, paused while below RSSI threshold    */
+/*   - subghz_threshold_rssi: 10-tick low hysteresis, "-----" = no gating    */
+/*   - view model: 0..255 bar heights, 100-point trace, "N spl." counter     */
+/*   - START -> REC -> IDLE (Erase/Send/Save) -> SAVED (New/Send/More:       */
+/*     Decode/Rename/Delete), NeedSaving guard on exit, RAW_ NN.sub names    */
 /* ------------------------------------------------------------------------- */
 
 #define SG_RR_RSSI_POINTS TRIADA_RAWREC_RSSI_POINTS
-enum { SG_RR_START = 0, SG_RR_REC, SG_RR_IDLE, SG_RR_NEEDSAVE };
-enum { SG_RR_ROS_ERASE = 0, SG_RR_ROS_SEND, SG_RR_ROS_SAVE, SG_RR_ROS_COUNT };
+#define SG_RR_REPLAY_MAX 8192
+#define SG_RR_TMP_NAME "RAW_"
+#define SG_RR_TMP_PATH SG_DIR "/RAW_.sub"
+#define SG_RR_GRAPH_MAXBAR 34
+
+enum { SG_RR_START = 0, SG_RR_REC, SG_RR_IDLE, SG_RR_SAVED };
+enum { SG_RR_ACT_ERASE = 0, SG_RR_ACT_SEND, SG_RR_ACT_SAVE, SG_RR_ACT_COUNT };
+enum { SG_RR_SAV_NEW = 0, SG_RR_SAV_SEND, SG_RR_SAV_MORE, SG_RR_SAV_COUNT };
+enum { SG_RR_MORE_DECODE = 0, SG_RR_MORE_RENAME, SG_RR_MORE_DELETE, SG_RR_MORE_COUNT };
 
 static triada_rawrec_t s_rr;
+static triada_thr_rssi_t s_rr_thr;
 static uint8_t s_rr_state = SG_RR_START;
-static uint8_t s_rr_act = SG_RR_ROS_SEND;
+static uint8_t s_rr_act = SG_RR_ACT_SEND;
 static bool s_rr_tx_repeat;
 static bool s_rr_recording_dev;
 static uint32_t s_rr_last_poll_ms;
-static uint32_t s_rr_last_rssi_ms;
+static uint32_t s_rr_last_tick_ms;
 static uint32_t s_rr_last_tx_ms;
 static uint32_t s_rr_anim_ms;
-static char s_rr_hints[48];
-static triada_subghz_signal_t s_rr_sig;
+static int8_t s_rr_rssi_dbm = -120;
+static uint32_t s_rr_freq_hz;
+static uint8_t s_rr_preset;
+static char s_rr_hints[64];
+
+static FILE* s_rr_file;
+static bool s_rr_file_valid; /* RAW_.sub exists on SD and holds the capture */
+static char s_rr_saved_name[32]; /* saved file name (with .sub) in SAVED state */
+static uint16_t s_rr_replay[SG_RR_REPLAY_MAX];
+static size_t s_rr_replay_count;
+static uint8_t s_rr_replay_first_level;
+static triada_subghz_signal_t s_rr_sig; /* loaded RAW signal (Send / Decode) */
+static bool s_rr_sig_valid;
+static triada_sg_worker_t s_rr_worker;
+static uint8_t s_rr_next_level;
+static bool s_rr_first_run;
+
+static triada_subghz_analysis_t s_an; /* analyzer screen state (defined below) */
+static const triada_subghz_signal_t* s_an_next_src;
+static bool sg_analyze_signal(const triada_subghz_signal_t* sig, triada_subghz_analysis_t* out);
+
+static TriadaList s_rrmore_list;
 
 static void sg_rr_hints_set(TriadaUi* ui, const char* text) {
     snprintf(s_rr_hints, sizeof(s_rr_hints), "%s", text);
     if(ui) ui->dirty = true;
+}
+
+static void sg_rr_threshold_changed(void) {
+    triada_thr_rssi_set(&s_rr_thr, (float)sg_thr_dbm());
+}
+
+static void sg_rr_replay_clear(void) {
+    s_rr_replay_count = 0;
+    s_rr_replay_first_level = 0;
+    s_rr_sig_valid = false;
+    triada_subghz_signal_init(&s_rr_sig);
+}
+
+/* raw.c subghz_protocol_raw_save_to_file_write(): one RAW_Data line per
+ * 512-sample block; also keeps the first SG_RR_REPLAY_MAX samples in RAM for
+ * Send / Decode. */
+static void sg_rr_block_cb(void* ctx, const int32_t* samples, size_t count) {
+    (void)ctx;
+    if(s_rr_file) {
+        fputs("RAW_Data:", s_rr_file);
+        for(size_t i = 0; i < count; i++) fprintf(s_rr_file, " %ld", (long)samples[i]);
+        fputc('\n', s_rr_file);
+        fflush(s_rr_file);
+    }
+    for(size_t i = 0; i < count && s_rr_replay_count < SG_RR_REPLAY_MAX; i++) {
+        const int32_t v = samples[i];
+        if(s_rr_replay_count == 0) s_rr_replay_first_level = (v < 0) ? 0u : 1u;
+        int32_t a = (v < 0) ? -v : v;
+        if(a > 65535) a = 65535;
+        s_rr_replay[s_rr_replay_count++] = (uint16_t)a;
+    }
+}
+
+static void sg_rr_sig_sync(void) {
+    triada_subghz_signal_init(&s_rr_sig);
+    snprintf(s_rr_sig.protocol, sizeof(s_rr_sig.protocol), "RAW");
+    s_rr_sig.raw = true;
+    s_rr_sig.frequency = s_rr_freq_hz;
+    s_rr_sig.preset = s_rr_preset;
+    s_rr_sig.raw_data = s_rr_replay;
+    s_rr_sig.raw_count = s_rr_replay_count;
+    s_rr_sig.raw_first_level = s_rr_replay_first_level;
+    s_rr_sig_valid = s_rr_replay_count > 0;
 }
 
 static void sg_rr_dev_stop(void) {
@@ -2068,19 +2422,35 @@ static void sg_rr_dev_stop(void) {
     }
 }
 
+static void sg_rr_reset_to_start(TriadaUi* ui) {
+    sg_rr_dev_stop();
+    s_rr_tx_repeat = false;
+    if(s_rr_file) {
+        fclose(s_rr_file);
+        s_rr_file = NULL;
+    }
+    triada_rawrec_init(&s_rr);
+    triada_rawrec_view_reset(&s_rr);
+    sg_rr_replay_clear();
+    s_rr_file_valid = false;
+    s_rr_saved_name[0] = '\0';
+    s_rr_state = SG_RR_START;
+    s_rr_act = SG_RR_ACT_SEND;
+    sg_rr_hints_set(ui, "SEL REC  LEFT config  hold UP back");
+}
+
 static void sg_rr_enter(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     sg_ensure();
-    triada_rawrec_init(&s_rr, sg_rx_frequency(), s_rx_preset, sg_thr_dbm());
-    s_rr_state = SG_RR_START;
-    s_rr_act = SG_RR_ROS_SEND;
-    s_rr_tx_repeat = false;
-    s_rr_recording_dev = false;
-    s_rr_last_poll_ms = 0;
-    s_rr_last_rssi_ms = 0;
-    s_rr_last_tx_ms = 0;
+    triada_rawrec_init(&s_rr);
+    triada_thr_rssi_init(&s_rr_thr, (float)sg_thr_dbm());
+    s_rr_freq_hz = sg_rx_frequency();
+    s_rr_preset = s_rx_preset;
+    s_rr_rssi_dbm = -120;
+    s_rr_last_tick_ms = 0;
     s_rr_anim_ms = 0;
-    sg_rr_hints_set(ui, "SEL REC  hold SEL config  hold UP back");
+    s_rr_file = NULL;
+    sg_rr_reset_to_start(ui);
 }
 
 static void sg_rr_exit(TriadaScreen* scr, TriadaUi* ui) {
@@ -2088,6 +2458,10 @@ static void sg_rr_exit(TriadaScreen* scr, TriadaUi* ui) {
     (void)ui;
     s_rr_tx_repeat = false;
     sg_rr_dev_stop();
+    if(s_rr_file) {
+        fclose(s_rr_file);
+        s_rr_file = NULL;
+    }
     if(s_dev_ready) {
         triada_subghz_set_preset(&s_dev, TRIADA_SUBGHZ_PRESET_OOK_650_ASYNC);
         triada_subghz_set_band(&s_dev, s_band);
@@ -2099,92 +2473,173 @@ static void sg_rr_start_rec(TriadaUi* ui) {
         triada_ui_toast(ui, "CC1101 not detected");
         return;
     }
+    if(!triada_board_sd_present()) {
+        triada_ui_toast(ui, "Requires an SD card");
+        return;
+    }
     sg_rr_dev_stop();
     s_rr_tx_repeat = false;
-    triada_rawrec_init(&s_rr, sg_rx_frequency(), s_rx_preset, sg_thr_dbm());
-    triada_rawrec_start(&s_rr);
-    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)s_rr.preset);
-    if(!triada_subghz_record_start(&s_dev, s_rr.freq_hz)) {
-        triada_rawrec_stop(&s_rr);
+    mkdir(SG_DIR, 0777);
+    remove(SG_RR_TMP_PATH);
+    FILE* f = fopen(SG_RR_TMP_PATH, "wb");
+    if(!f) {
+        triada_ui_toast(ui, "Cannot open RAW_.sub");
+        return;
+    }
+    s_rr_freq_hz = sg_rx_frequency();
+    s_rr_preset = s_rx_preset;
+    const char* ps = triada_subghz_preset_name((triada_subghz_preset_t)s_rr_preset);
+    fprintf(f,
+            "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: %lu\nPreset: %s\n"
+            "Protocol: RAW\n",
+            (unsigned long)s_rr_freq_hz, ps);
+    fflush(f);
+    s_rr_file = f;
+    s_rr_file_valid = false;
+    s_rr_saved_name[0] = '\0';
+    triada_rawrec_init(&s_rr);
+    triada_rawrec_open(&s_rr, sg_rr_block_cb, NULL);
+    triada_rawrec_view_reset(&s_rr);
+    sg_rr_replay_clear();
+    triada_thr_rssi_init(&s_rr_thr, (float)sg_thr_dbm());
+    triada_sg_worker_init(&s_rr_worker);
+    s_rr_first_run = true;
+    s_rr_next_level = 0;
+    s_rr_rssi_dbm = -120;
+    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)s_rr_preset);
+    if(!triada_subghz_record_start(&s_dev, s_rr_freq_hz)) {
+        triada_rawrec_close(&s_rr);
+        fclose(s_rr_file);
+        s_rr_file = NULL;
+        remove(SG_RR_TMP_PATH);
         triada_ui_toast(ui, "Record start failed");
         return;
     }
     s_rr_recording_dev = true;
     s_rr_state = SG_RR_REC;
     s_rr_last_poll_ms = 0;
-    s_rr_last_rssi_ms = 0;
+    s_rr_last_tick_ms = 0;
     s_rr_anim_ms = 0;
     sg_rr_hints_set(ui, "SEL stop  hold UP back");
 }
 
+/* Drain the RMT ring through the worker filter into the RAW recorder. */
+static void sg_rr_drain_runs(void) {
+    uint16_t tmp[64];
+    for(int guard = 0; guard < 64; guard++) {
+        bool ovf = false;
+        const size_t n =
+            triada_subghz_record_poll(&s_dev, tmp, sizeof(tmp) / sizeof(tmp[0]), &ovf);
+        if(n > 0) {
+            if(s_rr_first_run) {
+                s_rr_next_level = s_dev.rec_first_level & 1u;
+                s_rr_first_run = false;
+            }
+            for(size_t i = 0; i < n; i++) {
+                const uint8_t lvl = s_rr_next_level;
+                s_rr_next_level ^= 1u;
+                triada_sg_edge_t ed;
+                if(triada_sg_worker_feed(&s_rr_worker, lvl, tmp[i], &ed)) {
+                    triada_rawrec_feed(&s_rr, ed.level, ed.duration);
+                }
+            }
+        }
+        if(n == 0) break;
+    }
+}
+
 static void sg_rr_stop_rec(TriadaUi* ui) {
     if(s_rr_recording_dev) {
-        /* drain what is still in the capture ring */
-        for(int i = 0; i < 8; i++) {
-            uint16_t tmp[64];
-            bool ovf = false;
-            size_t n = triada_subghz_record_poll(&s_dev, tmp, sizeof(tmp) / sizeof(tmp[0]), &ovf);
-            if(n == 0) break;
-            (void)triada_rawrec_append(&s_rr, tmp, n);
-        }
+        sg_rr_drain_runs();
         triada_subghz_record_stop(&s_dev);
         s_rr_recording_dev = false;
     }
-    triada_rawrec_stop(&s_rr);
-    if(s_rr.count == 0) {
-        triada_rawrec_reset(&s_rr);
-        s_rr_state = SG_RR_START;
-        sg_rr_hints_set(ui, "SEL REC  hold SEL config  hold UP back");
-        triada_ui_toast(ui, "No signal captured");
-    } else {
-        s_rr_state = SG_RR_IDLE;
-        s_rr_act = SG_RR_ROS_SEND;
-        sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold SEL repeat");
+    /* subghz_protocol_raw_save_to_file_stop(): flush the partial block, close */
+    if(triada_rawrec_is_open(&s_rr)) triada_rawrec_close(&s_rr);
+    if(s_rr_file) {
+        fflush(s_rr_file);
+        fclose(s_rr_file);
+        s_rr_file = NULL;
     }
+    s_rr_file_valid = true;
+    sg_rr_sig_sync();
+    s_rr_state = SG_RR_IDLE;
+    s_rr_act = SG_RR_ACT_SEND;
+    sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold SEL repeat");
 }
 
 static void sg_rr_erase(TriadaUi* ui) {
     sg_rr_dev_stop();
-    s_rr_tx_repeat = false;
-    triada_rawrec_reset(&s_rr);
+    remove(SG_RR_TMP_PATH);
+    sg_rr_reset_to_start(ui);
+}
+
+static void sg_rr_new(TriadaUi* ui) {
+    /* LoadKeyIDLE -> Start: forget the saved capture view, keep the file */
+    triada_rawrec_init(&s_rr);
+    triada_rawrec_view_reset(&s_rr);
+    triada_thr_rssi_init(&s_rr_thr, (float)sg_thr_dbm());
+    sg_rr_replay_clear();
     s_rr_state = SG_RR_START;
-    s_rr_act = SG_RR_ROS_SEND;
-    sg_rr_hints_set(ui, "SEL REC  hold SEL config  hold UP back");
+    s_rr_act = SG_RR_ACT_SEND;
+    s_rr_tx_repeat = false;
+    sg_rr_hints_set(ui, "SEL REC  LEFT config  hold UP back");
 }
 
 static bool sg_rr_send_frame(uint8_t repeats) {
-    if(!s_dev_ready || s_rr.count == 0) return false;
-    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)s_rr.preset);
-    return triada_subghz_replay(&s_dev, s_rr.samples, s_rr.count, s_rr.freq_hz, repeats);
+    if(!s_dev_ready || !s_rr_sig_valid) return false;
+    triada_subghz_set_preset(&s_dev, (triada_subghz_preset_t)s_rr_preset);
+    return sg_replay_signal(&s_rr_sig, repeats);
+}
+
+static bool sg_rr_name_ok(const char* clean, char* out_path, size_t cap) {
+    char name[40];
+    if(sg_ends_sub(clean)) snprintf(name, sizeof(name), "%s", clean);
+    else snprintf(name, sizeof(name), "%s.sub", clean);
+    snprintf(out_path, cap, "%s/%s", SG_DIR, name);
+    return true;
 }
 
 static void sg_rr_save_done(TriadaUi* ui, const char* text, void* ctx) {
     (void)ctx;
-    if(s_rr.count == 0) return;
-    triada_subghz_signal_init(&s_rr_sig);
-    snprintf(s_rr_sig.protocol, sizeof(s_rr_sig.protocol), "RAW");
-    s_rr_sig.raw = true;
-    s_rr_sig.frequency = s_rr.freq_hz;
-    s_rr_sig.preset = s_rr.preset;
-    s_rr_sig.raw_data = s_rr.samples;
-    s_rr_sig.raw_count = s_rr.count;
-    s_rr_sig.raw_first_level = 0;
-    if(sg_write_sub_file(ui, &s_rr_sig, text)) {
-        triada_rawrec_mark_saved(&s_rr);
-        if(s_rr_state == SG_RR_NEEDSAVE) {
-            s_rr_state = SG_RR_IDLE;
-            s_rr_act = SG_RR_ROS_SEND;
-            sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold SEL repeat");
+    if(!s_rr_file_valid) return;
+    char clean[32], target[128];
+    sg_sanitize_name(clean, sizeof(clean), text);
+    if(!clean[0]) snprintf(clean, sizeof(clean), "RAW_01");
+    sg_rr_name_ok(clean, target, sizeof(target));
+    if(strcmp(target, SG_RR_TMP_PATH) == 0) {
+        triada_ui_toast(ui, "Pick another name");
+        ui_text_input(ui, "Save RAW (.sub)", clean, false, 24, sg_rr_save_done, NULL);
+        return;
+    }
+    {
+        FILE* probe = fopen(target, "rb");
+        if(probe) {
+            fclose(probe);
+            triada_ui_toast(ui, "File exists: pick another name");
+            ui_text_input(ui, "Save RAW (.sub)", clean, false, 24, sg_rr_save_done, NULL);
+            return;
         }
     }
+    mkdir(SG_DIR, 0777);
+    if(rename(SG_RR_TMP_PATH, target) != 0) {
+        triada_ui_toast(ui, "Cannot write SD");
+        return;
+    }
+    /* store the file name (with .sub) for the SAVED state / Rename / Delete */
+    const char* slash = strrchr(target, '/');
+    snprintf(s_rr_saved_name, sizeof(s_rr_saved_name), "%.31s", slash ? slash + 1 : target);
+    s_rr_file_valid = false;
+    s_rr_state = SG_RR_SAVED;
+    s_rr_act = SG_RR_SAV_SEND;
+    sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold UP back");
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Saved %.30s", s_rr_saved_name);
+    triada_ui_toast(ui, msg);
 }
 
 static void sg_rr_save_prompt(TriadaUi* ui) {
-    if(s_rr.count == 0) return;
-    if(!triada_board_sd_present()) {
-        triada_ui_toast(ui, "No SD card");
-        return;
-    }
+    if(!s_rr_file_valid) return;
     char initial[24];
     snprintf(initial, sizeof(initial), "RAW_01");
     mkdir(SG_DIR, 0777);
@@ -2200,6 +2655,164 @@ static void sg_rr_save_prompt(TriadaUi* ui) {
         fclose(probe);
     }
     ui_text_input(ui, "Save RAW (.sub)", initial, false, 24, sg_rr_save_done, NULL);
+}
+
+/* ---- Rename / Delete for a saved RAW file (More -> Rename / Delete) ---- */
+
+static void sg_rr_rename_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    if(!s_rr_saved_name[0]) return;
+    char clean[32], target[128], oldp[128];
+    sg_sanitize_name(clean, sizeof(clean), text);
+    if(!clean[0]) return;
+    sg_rr_name_ok(clean, target, sizeof(target));
+    snprintf(oldp, sizeof(oldp), "%s/%s", SG_DIR, s_rr_saved_name);
+    if(strcmp(target, oldp) == 0) return;
+    {
+        FILE* probe = fopen(target, "rb");
+        if(probe) {
+            fclose(probe);
+            triada_ui_toast(ui, "File exists: pick another name");
+            ui_text_input(ui, "Rename RAW (.sub)", clean, false, 24, sg_rr_rename_done, NULL);
+            return;
+        }
+    }
+    if(rename(oldp, target) != 0) {
+        triada_ui_toast(ui, "Rename failed");
+        return;
+    }
+    const char* slash = strrchr(target, '/');
+    snprintf(s_rr_saved_name, sizeof(s_rr_saved_name), "%.31s", slash ? slash + 1 : target);
+    triada_ui_toast(ui, "Renamed");
+}
+
+static void sg_rr_rename_prompt(TriadaUi* ui) {
+    if(!s_rr_saved_name[0]) return;
+    char base[32];
+    snprintf(base, sizeof(base), "%s", s_rr_saved_name);
+    char* dot = strrchr(base, '.');
+    if(dot) *dot = '\0';
+    ui_text_input(ui, "Rename RAW (.sub)", base, false, 24, sg_rr_rename_done, NULL);
+}
+
+static void sg_rr_delete_done(TriadaUi* ui, void* ctx) {
+    (void)ctx;
+    if(s_rr_saved_name[0]) {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/%s", SG_DIR, s_rr_saved_name);
+        remove(path);
+    }
+    ui_pop(ui); /* pop the More screen (if open) */
+    triada_rawrec_init(&s_rr);
+    triada_rawrec_view_reset(&s_rr);
+    sg_rr_replay_clear();
+    s_rr_saved_name[0] = '\0';
+    s_rr_file_valid = false;
+    s_rr_state = SG_RR_START;
+    s_rr_act = SG_RR_ACT_SEND;
+    sg_rr_hints_set(ui, "SEL REC  LEFT config  hold UP back");
+    triada_ui_toast(ui, "Deleted");
+}
+
+/* ---- More submenu: Decode / Rename / Delete ---- */
+
+static void sg_rrmore_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    ui_list_init(&s_rrmore_list, SG_RR_MORE_COUNT, apps_rows(ui));
+}
+
+static bool sg_rrmore_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_rrmore_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_rrmore_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        switch(s_rrmore_list.sel) {
+        case SG_RR_MORE_DECODE: {
+            triada_subghz_analysis_t probe;
+            if(s_rr_sig_valid && sg_analyze_signal(&s_rr_sig, &probe)) {
+                s_an_next_src = &s_rr_sig;
+                ui_push(ui, sg_analyzer_screen(), +1);
+            } else {
+                triada_ui_toast(ui, "Decode: not recognized");
+            }
+            return true;
+        }
+        case SG_RR_MORE_RENAME:
+            sg_rr_rename_prompt(ui);
+            return true;
+        case SG_RR_MORE_DELETE: {
+            char title[48];
+            snprintf(title, sizeof(title), "Delete %.28s?", s_rr_saved_name);
+            ui_confirm(ui, title, "RAW signal", "delete", sg_rr_delete_done, NULL);
+            return true;
+        }
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sg_rrmore_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    (void)ctx;
+    (void)selected;
+    (void)value;
+    (void)value_color;
+    static const char* const labels[SG_RR_MORE_COUNT] = {"Decode", "Rename", "Delete"};
+    snprintf(label, label_cap, "%s", (index >= 0 && index < SG_RR_MORE_COUNT) ? labels[index] : "");
+    if(value_cap) value[0] = '\0';
+}
+
+static void sg_rrmore_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    TriadaRect r = ui_content_rect(ui);
+    r.y += 4;
+    r.h -= 4;
+    ui_list_draw(c, ui->th, r, &s_rrmore_list, sg_rrmore_row, ui);
+}
+
+static const TriadaScreenOps k_sg_rrmore_ops = {
+    .name = "subghz-rrmore",
+    .enter = sg_rrmore_enter,
+    .input = sg_rrmore_input,
+    .draw = sg_rrmore_draw,
+};
+
+static TriadaScreen k_sg_rrmore = {
+    .ops = &k_sg_rrmore_ops,
+    .title = "RAW file",
+    .hints = "UP/DW move   SEL open   hold UP back",
+};
+
+static TriadaScreen* sg_rrmore_screen(void) {
+    return &k_sg_rrmore;
+}
+
+/* ---- Read RAW input / tick / draw ---- */
+
+static void sg_rr_exit_confirm(TriadaUi* ui, void* ctx) {
+    (void)ctx;
+    remove(SG_RR_TMP_PATH);
+    s_rr_file_valid = false;
+    triada_rawrec_init(&s_rr);
+    triada_rawrec_view_reset(&s_rr);
+    sg_rr_replay_clear();
+    s_rr_state = SG_RR_START;
+    ui_pop(ui); /* Read RAW screen exit */
 }
 
 static bool sg_readraw_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
@@ -2226,7 +2839,6 @@ static bool sg_readraw_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tri
     }
     if(s_rr_state == SG_RR_IDLE) {
         if(s_rr_tx_repeat) {
-            /* Any key stops continuous sending. */
             if(ev == TRIADA_KEY_SHORT || key == TRIADA_KEY_BACK) {
                 s_rr_tx_repeat = false;
                 sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold SEL repeat");
@@ -2236,20 +2848,20 @@ static bool sg_readraw_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tri
         }
         if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) &&
            (key == TRIADA_KEY_UP || key == TRIADA_KEY_LEFT)) {
-            s_rr_act = (uint8_t)((s_rr_act + SG_RR_ROS_COUNT - 1) % SG_RR_ROS_COUNT);
+            s_rr_act = (uint8_t)((s_rr_act + SG_RR_ACT_COUNT - 1) % SG_RR_ACT_COUNT);
             ui->dirty = true;
             return true;
         }
         if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) &&
            (key == TRIADA_KEY_DOWN || key == TRIADA_KEY_RIGHT)) {
-            s_rr_act = (uint8_t)((s_rr_act + 1) % SG_RR_ROS_COUNT);
+            s_rr_act = (uint8_t)((s_rr_act + 1) % SG_RR_ACT_COUNT);
             ui->dirty = true;
             return true;
         }
         if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
-            if(s_rr_act == SG_RR_ROS_ERASE) {
+            if(s_rr_act == SG_RR_ACT_ERASE) {
                 sg_rr_erase(ui);
-            } else if(s_rr_act == SG_RR_ROS_SEND) {
+            } else if(s_rr_act == SG_RR_ACT_SEND) {
                 const uint8_t rep = sg_repeats();
                 if(sg_rr_send_frame(rep)) {
                     char msg[32];
@@ -2259,13 +2871,70 @@ static bool sg_readraw_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tri
                     triada_ui_toast(ui, "Send failed");
                 }
                 ui->dirty = true;
-            } else if(s_rr_act == SG_RR_ROS_SAVE) {
+            } else if(s_rr_act == SG_RR_ACT_SAVE) {
                 sg_rr_save_prompt(ui);
             }
             return true;
         }
         if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
-            if(s_rr_act == SG_RR_ROS_SEND) {
+            if(s_rr_act == SG_RR_ACT_SEND && s_rr_sig_valid) {
+                s_rr_tx_repeat = true;
+                s_rr_last_tx_ms = 0;
+                s_rr_anim_ms = 0;
+                sg_rr_hints_set(ui, "Sending... any key to stop");
+            } else if(s_rr_act == SG_RR_ACT_SAVE) {
+                sg_rr_save_prompt(ui);
+            }
+            return true;
+        }
+        if(key == TRIADA_KEY_BACK) {
+            /* subghz_scene_need_saving: Exit to Sub-GHz Menu? */
+            ui_confirm(ui, "Exit to Sub-GHz Menu?", "All unsaved data will be lost!", "exit",
+                       sg_rr_exit_confirm, NULL);
+            return true;
+        }
+        return false;
+    }
+    if(s_rr_state == SG_RR_SAVED) {
+        if(s_rr_tx_repeat) {
+            if(ev == TRIADA_KEY_SHORT || key == TRIADA_KEY_BACK) {
+                s_rr_tx_repeat = false;
+                sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold UP back");
+                return true;
+            }
+            return true;
+        }
+        if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) &&
+           (key == TRIADA_KEY_UP || key == TRIADA_KEY_LEFT)) {
+            s_rr_act = (uint8_t)((s_rr_act + SG_RR_SAV_COUNT - 1) % SG_RR_SAV_COUNT);
+            ui->dirty = true;
+            return true;
+        }
+        if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) &&
+           (key == TRIADA_KEY_DOWN || key == TRIADA_KEY_RIGHT)) {
+            s_rr_act = (uint8_t)((s_rr_act + 1) % SG_RR_SAV_COUNT);
+            ui->dirty = true;
+            return true;
+        }
+        if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+            if(s_rr_act == SG_RR_SAV_NEW) {
+                sg_rr_new(ui);
+            } else if(s_rr_act == SG_RR_SAV_SEND) {
+                const uint8_t rep = sg_repeats();
+                if(sg_rr_send_frame(rep)) {
+                    char msg[32];
+                    snprintf(msg, sizeof(msg), "Sent x%u", (unsigned)rep);
+                    triada_ui_toast(ui, msg);
+                } else {
+                    triada_ui_toast(ui, "Send failed");
+                }
+            } else if(s_rr_act == SG_RR_SAV_MORE) {
+                ui_push(ui, sg_rrmore_screen(), +1);
+            }
+            return true;
+        }
+        if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+            if(s_rr_act == SG_RR_SAV_SEND && s_rr_sig_valid) {
                 s_rr_tx_repeat = true;
                 s_rr_last_tx_ms = 0;
                 s_rr_anim_ms = 0;
@@ -2273,39 +2942,8 @@ static bool sg_readraw_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tri
             }
             return true;
         }
-        if(key == TRIADA_KEY_BACK && ev == TRIADA_KEY_SHORT) {
-            if(s_rr.saved || s_rr.count == 0) return false; /* pop */
-            s_rr_state = SG_RR_NEEDSAVE;
-            s_rr_act = 1; /* Save */
-            sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold UP back");
-            return true;
-        }
+        if(key == TRIADA_KEY_BACK) return false; /* pop back to the menu */
         return false;
-    }
-    if(s_rr_state == SG_RR_NEEDSAVE) {
-        if(key == TRIADA_KEY_BACK && ev == TRIADA_KEY_SHORT) {
-            s_rr_state = SG_RR_IDLE;
-            s_rr_act = SG_RR_ROS_SEND;
-            sg_rr_hints_set(ui, "SEL run  LEFT/RIGHT  hold SEL repeat");
-            return true;
-        }
-        if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) &&
-           (key == TRIADA_KEY_UP || key == TRIADA_KEY_LEFT || key == TRIADA_KEY_DOWN ||
-            key == TRIADA_KEY_RIGHT)) {
-            s_rr_act = (uint8_t)((s_rr_act + 1) % 2);
-            ui->dirty = true;
-            return true;
-        }
-        if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
-            if(s_rr_act == 0) {
-                /* Discard and leave. */
-                ui_pop(ui);
-            } else {
-                sg_rr_save_prompt(ui);
-            }
-            return true;
-        }
-        return true;
     }
     return false;
 }
@@ -2317,21 +2955,18 @@ static bool sg_readraw_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     if(s_rr_state == SG_RR_REC) {
         if(s_rr_last_poll_ms == 0 || (now_ms - s_rr_last_poll_ms) >= 10u) {
             s_rr_last_poll_ms = now_ms;
-            uint16_t tmp[64];
-            bool ovf = false;
-            size_t n = triada_subghz_record_poll(&s_dev, tmp, sizeof(tmp) / sizeof(tmp[0]), &ovf);
-            if(n > 0 && triada_rawrec_append(&s_rr, tmp, n)) need = true;
-            if(triada_rawrec_is_full(&s_rr)) {
-                triada_ui_toast(ui, "Buffer full");
-                sg_rr_stop_rec(ui);
-                return true;
-            }
+            sg_rr_drain_runs();
+            need = true; /* live sample counter */
         }
-        if(s_rr_last_rssi_ms == 0 || (now_ms - s_rr_last_rssi_ms) >= 45u) {
-            s_rr_last_rssi_ms = now_ms;
+        if(s_rr_last_tick_ms == 0 || (now_ms - s_rr_last_tick_ms) >= 100u) {
+            s_rr_last_tick_ms = now_ms;
             int8_t dbm = -120;
             if(triada_subghz_read_rssi(&s_dev, &dbm)) {
-                triada_rawrec_rssi(&s_rr, dbm);
+                s_rr_rssi_dbm = dbm;
+                /* scene tick: threshold rssi -> view trace + pause recording */
+                const bool above = triada_thr_rssi_update(&s_rr_thr, (float)dbm);
+                triada_rawrec_pause(&s_rr, !above);
+                triada_rawrec_view_rssi(&s_rr, dbm, above);
                 need = true;
             }
         }
@@ -2339,11 +2974,10 @@ static bool sg_readraw_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
             s_rr_anim_ms = now_ms;
             need = true;
         }
-    } else if(s_rr_state == SG_RR_IDLE && s_rr_tx_repeat) {
+    } else if((s_rr_state == SG_RR_IDLE || s_rr_state == SG_RR_SAVED) && s_rr_tx_repeat) {
         if(s_rr_last_tx_ms == 0 || (now_ms - s_rr_last_tx_ms) >= 60u) {
             s_rr_last_tx_ms = now_ms;
             (void)sg_rr_send_frame(1);
-            need = true;
         }
         if((now_ms / 200u) != (s_rr_anim_ms / 200u)) {
             s_rr_anim_ms = now_ms;
@@ -2375,15 +3009,18 @@ static void sg_raw_strip_draw(TriadaCanvas* c, const TriadaTheme* th, TriadaRect
     gfx_hline(c, 8, y + 24, TRIADA_SCREEN_W - 16, th->border);
 }
 
+/* subghz_read_raw_draw_rssi(): 100-slot trace, bar heights 0..255 mapped to
+ * the graph height (the reference uses ~34 px for the 0..255 range). */
 static void sg_rr_graph_draw(TriadaCanvas* c, const TriadaTheme* th, int x0, int y0, int w, int h) {
     gfx_fill_round_rect(c, x0 - 4, y0 - 2, w + 8, h + 4, 5, th->surface);
     gfx_round_frame(c, x0 - 4, y0 - 2, w + 8, h + 4, 5, th->border);
     gfx_hline(c, x0, y0 + h, w, th->border);
 
-    /* Running if signal above threshold: draw the threshold line. */
+    /* threshold line only when gating is enabled ("-----" hides it) */
     if(s_rssi_thr_idx != 0) {
-        const int bar = triada_rawrec_rssi_bar(k_rssi_thr_values[s_rssi_thr_idx]);
-        const int ty = y0 + h - (bar * h) / 100;
+        int bar = triada_rawrec_rssi_bar(k_rssi_thr_values[s_rssi_thr_idx]);
+        if(bar > SG_RR_GRAPH_MAXBAR) bar = SG_RR_GRAPH_MAXBAR;
+        const int ty = y0 + h - (bar * h) / SG_RR_GRAPH_MAXBAR;
         for(int x = 0; x < w; x += 8) {
             int seg = w - x;
             if(seg > 4) seg = 4;
@@ -2391,33 +3028,38 @@ static void sg_rr_graph_draw(TriadaCanvas* c, const TriadaTheme* th, int x0, int
         }
     }
 
-    const int cursor = s_rr.rssi_wrapped ? SG_RR_RSSI_POINTS - 1 : (int)s_rr.rssi_head;
-    for(int i = 0; i < SG_RR_RSSI_POINTS; i++) {
-        uint8_t v;
-        if(s_rr.rssi_wrapped) v = s_rr.rssi_hist[(s_rr.rssi_head + i) % SG_RR_RSSI_POINTS];
-        else v = (i <= cursor) ? s_rr.rssi_hist[i] : 0;
-        if(v == 0) continue;
-        int bh = (v * h) / 100;
+    const int nslots = s_rr.rssi_wrapped ? (int)SG_RR_RSSI_POINTS : ((int)s_rr.rssi_head + 1);
+    for(int i = 0; i < nslots && i < (int)SG_RR_RSSI_POINTS; i++) {
+        int slot;
+        if(s_rr.rssi_wrapped)
+            slot = ((int)s_rr.rssi_head + 1 + i) % (int)SG_RR_RSSI_POINTS;
+        else
+            slot = i;
+        int v = s_rr.rssi_hist[slot];
+        if(v <= 0) continue;
+        if(v > SG_RR_GRAPH_MAXBAR) v = SG_RR_GRAPH_MAXBAR;
+        int bh = (v * h) / SG_RR_GRAPH_MAXBAR;
         if(bh < 1) bh = 1;
         const int x = x0 + (i * w) / SG_RR_RSSI_POINTS;
-        const uint16_t col = (v >= 70) ? th->green : ((v >= 40) ? th->accent : th->accent_lo);
+        const uint16_t col = (v >= 25) ? th->green : ((v >= 12) ? th->accent : th->accent_lo);
         gfx_fill_rect(c, x, y0 + h - bh, 2, bh, col);
     }
-    /* Current sample at the cursor. */
+    /* live sample / cursor at the head slot */
     {
-        const uint8_t v = s_rr.rssi_cur;
-        if(v > 0) {
-            int bh = (v * h) / 100;
-            if(bh < 1) bh = 1;
-            const int x = x0 + (cursor * w) / SG_RR_RSSI_POINTS;
-            gfx_fill_rect(c, x, y0 + h - bh, 2, bh, th->accent_hi);
-            gfx_vline(c, x + 1, y0, h, th->accent_hi);
-        }
+        int v = s_rr.rssi_cur;
+        if(v > SG_RR_GRAPH_MAXBAR) v = SG_RR_GRAPH_MAXBAR;
+        int bh = (v * h) / SG_RR_GRAPH_MAXBAR;
+        if(bh < 1) bh = 1;
+        const int idx = s_rr.rssi_wrapped ? (int)(SG_RR_RSSI_POINTS - 1u) : (int)s_rr.rssi_head;
+        const int x = x0 + (idx * w) / SG_RR_RSSI_POINTS;
+        gfx_fill_rect(c, x, y0 + h - bh, 2, bh, th->accent_hi);
+        gfx_vline(c, x + 1, y0, h, th->accent_hi);
     }
     gfx_text(c, x0 + 3, y0 + 1, "RSSI", th->font_text, th->muted);
     char dbuf[16];
     snprintf(dbuf, sizeof(dbuf), "%d dBm", (int)s_rr.rssi_dbm);
-    gfx_text(c, x0 + w - gfx_text_width(dbuf, th->font_text), y0 + 1, dbuf, th->font_text, th->dim);
+    gfx_text(c, x0 + w - gfx_text_width(dbuf, th->font_text), y0 + 1, dbuf, th->font_text,
+             th->dim);
 }
 
 static void sg_rr_buttons_draw(TriadaCanvas* c, const TriadaTheme* th, TriadaRect r,
@@ -2449,19 +3091,21 @@ static void sg_readraw_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
                  msg, th->font_text, th->red);
         return;
     }
-    const uint32_t rr_freq = (s_rr_state == SG_RR_START) ? sg_rx_frequency() : s_rr.freq_hz;
-    const uint8_t rr_preset = (s_rr_state == SG_RR_START) ? s_rx_preset : s_rr.preset;
-    sg_raw_strip_draw(c, th, r, rr_freq, rr_preset, s_rr.count);
+    const uint32_t rr_freq = (s_rr_state == SG_RR_START) ? sg_rx_frequency() : s_rr_freq_hz;
+    const uint8_t rr_preset = (s_rr_state == SG_RR_START) ? s_rx_preset : s_rr_preset;
+    const size_t samples =
+        (s_rr_state == SG_RR_REC || s_rr_state == SG_RR_IDLE) ? triada_rawrec_sample_count(&s_rr)
+                                                               : s_rr_replay_count;
+    sg_raw_strip_draw(c, th, r, rr_freq, rr_preset, samples);
     sg_rr_graph_draw(c, th, 12, r.y + 33, TRIADA_SCREEN_W - 24, 46);
 
-    const int sy = r.y + 86;
+    const int sy = r.y + 84;
     if(s_rr_state == SG_RR_START) {
         const char* l1 = "Press SEL to record RAW";
-        const char* l2 = "Hold a remote button near the device";
         gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l1, th->font_text)) / 2, sy, l1, th->font_text,
                  th->text);
-        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l2, th->font_text)) / 2, sy + 16, l2,
-                 th->font_text, th->dim);
+        static const char* const labels[2] = {"Config", "REC"};
+        sg_rr_buttons_draw(c, th, r, labels, 2, 1, false);
     } else if(s_rr_state == SG_RR_REC) {
         const bool blink = ((ui_millis(ui) / 250u) & 1u) != 0;
         const char* rec = blink ? "REC" : "rec";
@@ -2476,22 +3120,27 @@ static void sg_readraw_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         if(s_rr_tx_repeat) {
             l1 = "Sending... any key stops";
             lcol = th->yellow;
-        } else if(s_rr.saved) {
-            l1 = "Saved";
-            lcol = th->green;
+        } else if(samples == 0) {
+            l1 = "No samples - Erase to restart";
+            lcol = th->yellow;
         } else {
             l1 = "Stopped: choose an action";
         }
         gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l1, th->font_text)) / 2, sy, l1, th->font_text,
                  lcol);
-        static const char* const labels[SG_RR_ROS_COUNT] = {"Erase", "Send", "Save"};
-        sg_rr_buttons_draw(c, th, r, labels, SG_RR_ROS_COUNT, s_rr_act, true);
-    } else if(s_rr_state == SG_RR_NEEDSAVE) {
-        const char* l1 = "Exit - unsaved RAW data will be lost";
-        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l1, th->font_text)) / 2, sy, l1,
-                 th->font_text, th->yellow);
-        static const char* const labels[2] = {"Discard", "Save"};
-        sg_rr_buttons_draw(c, th, r, labels, 2, s_rr_act, true);
+        static const char* const labels[SG_RR_ACT_COUNT] = {"Erase", "Send", "Save"};
+        sg_rr_buttons_draw(c, th, r, labels, SG_RR_ACT_COUNT, s_rr_act, true);
+    } else if(s_rr_state == SG_RR_SAVED) {
+        const char* l1 = s_rr_saved_name[0] ? s_rr_saved_name : "Saved";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l1, th->font_text)) / 2, sy, l1, th->font_text,
+                 th->green);
+        if(s_rr_tx_repeat) {
+            const char* l2 = "Sending... any key stops";
+            gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l2, th->font_text)) / 2, sy + 15, l2,
+                     th->font_text, th->yellow);
+        }
+        static const char* const labels[SG_RR_SAV_COUNT] = {"New", "Send", "More"};
+        sg_rr_buttons_draw(c, th, r, labels, SG_RR_SAV_COUNT, s_rr_act, false);
     }
 }
 
@@ -2892,9 +3541,6 @@ static TriadaScreen* sg_weather_screen(void) {
 /* ------------------------------------------------------------------------- */
 /* Analyzer (captured signal -> protocol / key / TE)                         */
 /* ------------------------------------------------------------------------- */
-
-static triada_subghz_analysis_t s_an;
-static const triada_subghz_signal_t* s_an_next_src;
 
 /* Analyze either a RAW capture or a parsed key-file signal (the latter is
  * expanded into one on-air frame first). */

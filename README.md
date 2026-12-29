@@ -15,19 +15,28 @@ press Reset while holding UP.
 - System: battery gauge (NCR18650B curve), time via WiFi SNTP, brightness/timeouts, deep sleep,
   SD info, heap/PSRAM, self-test.
 - **Sub-GHz (CC1101)** - Momentum mechanics ported to the 320x170 UI:
-  - **Read**: live receiver (frequency / modulation / RSSI strip, history of decoded signals:
-    Princeton, CAME 12/24, Nice FLO, GateTX, Linear, generic PWM, plus Momentum protocol decoders
-    Holtek, Holtek_HT12X, MegaCode, Mastercode, CAME Atomo, CAME TWEE, Faac SLH, Alutech AT-4N,
-    Marantec, Marantec24, Hormann HSM, Cham_Code, LinearDelta3, Intertechno_V3, Doitrand,
-    Hay21, X10, GangQi, Beninca ARC, Somfy Telis, Somfy Keytis, Nice FloR-S, Elplast; optional
-    **Bin RAW**),
-    signal info card with **Send / Save .sub / Delete**, **Config**: Frequency (8 presets +
-    custom MHz), Modulation (AM650/AM270), **Hopping** (OFF or stay threshold -90..-40 dBm over
-    Momentum's hopper list), **Bin RAW** (OFF by default; Momentum's validator + adaptive RSSI
-    gate), Reset to default.
-  - **Read RAW**: RSSI trace graph with threshold line and `N spl.` counter, SEL = REC / Stop,
-    then **Erase / Send / Save** (hold SEL = continuous repeat, Save = `RAW_NN.sub`, exit guard
-    for unsaved captures), config with Frequency / Modulation / RSSI Threshold.
+  - **Read**: full Momentum receiver mechanics - live 30 us edge filter (`subghz_worker`:
+    spike folding + same-level merge), streaming static decoders (GateTX, Nice FLO, CAME,
+    Princeton double-decode rule, Linear) and the extended pack (Holtek, Holtek_HT12X, MegaCode,
+    Mastercode, CAME Atomo, CAME TWEE, Faac SLH, Alutech AT-4N, Marantec, Marantec24,
+    Hormann HSM, Cham_Code, LinearDelta3, Intertechno_V3, Doitrand, Elplast, Hay21, X10,
+    GangQi, Beninca ARC, Somfy Telis, Somfy Keytis, Nice FloR-S, Nice One); no generic PWM
+    heuristics. 55-entry history with protocol hash dedupe inside 500 ms, optional
+    "Delete old signals", selection shows the signal time instead of the key for 1.5 s, status
+    bar `NN/55` + `H` (hopping) / `B` (Bin RAW) badge, "Exit to Sub-GHz Menu? All unsaved data
+    will be lost!" guard. **Config**: Frequency (8 presets + custom MHz), Modulation
+    (AM650/AM270), Hopping / Hopping RSSI (OFF or stay threshold -90..-40 dBm over Momentum's
+    hopper list), **Bin RAW** (OFF by default; Momentum's RSSI-gated decoder with adaptive noise
+    floor and 2048-sample capture), Ignore ReversRB2 / Alarms / Sensors / Princeton /
+    Nice FloR-S, Delete old signals, Reset to default. Signal info card: **Send / Save .sub /
+    Delete**; hold SEL on a list item deletes it.
+  - **Read RAW**: full Momentum recording mechanics - RAW_.sub written live to SD with
+    `RAW_Data:` blocks of 512 signed samples (+HIGH / -LOW, 50 us .. 1 s, level changes only),
+    RSSI-threshold gating with 10-tick low hysteresis (`-----` = record everything, -85..-40 dBm),
+    view trace with 100 bars and `N spl.` sample counter, SEL = REC / Stop, then
+    **Erase / Send / Save** (hold SEL = continuous repeat), saved state with **New / Send / More**
+    (Decode / Rename / Delete), exit guard for unsaved captures, config with Frequency /
+    Modulation / RSSI Threshold.
   - **Read weather station** (Oregon v1/v2/v3, LaCrosse, Acurite, Bresser, Ambient Weather and
     more - `components/triada_subghz/include/triada_weather.h`), **Bruteforce**, **Saved**
     (`.sub` browser/replay + analyze), **Analyzer**, **Frequency Analyzer**, **RF Spectrogram**

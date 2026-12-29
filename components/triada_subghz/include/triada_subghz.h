@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 /* triada_subghz - CC1101 Sub-GHz backend for TriadaOS.
  *
  * Transport-driven CC1101 driver (see docs/ARCH.md sections 4 and 5.2):
@@ -277,7 +277,7 @@ void triada_subghz_rec_feed(triada_subghz_t* dev, uint8_t level, uint32_t durati
 size_t triada_subghz_rec_drain(triada_subghz_t* dev, uint16_t* out, size_t max);
 
 /* Replay raw OOK timings at freq_hz, repeated `repeats` times (>= 1).
- * durations_us[0] is transmitted at LOW level (idle) — that is what
+ * durations_us[0] is transmitted at LOW level (idle) вЂ” that is what
  * recording and .sub parse produce; use triada_subghz_replay_plan()/
  * esp_tx_run() directly for data starting at HIGH level. Requires the ESP
  * hooks. Synchronous (blocks until the last repeat finished). */
@@ -306,7 +306,7 @@ size_t triada_subghz_replay_plan(const uint16_t* durations_us, size_t count,
  * (24-bit), "Linear" (10-bit), generic "PWM" or "Unknown". */
 typedef struct {
     bool valid;          /* at least a plausible frame was decoded */
-    char protocol[16];   /* protocol name, "PWM" or "Unknown" */
+    char protocol[24];   /* protocol name, "PWM" or "Unknown" */
     uint32_t key;        /* decoded bits, MSB-first, low 32 bits (compat) */
     uint64_t key64;      /* full decoded key (up to 64 bits, MSB-first) */
     bool key_wide;       /* true when key64 carries more than 32 bits */
