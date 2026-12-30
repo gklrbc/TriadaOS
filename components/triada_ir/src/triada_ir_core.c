@@ -868,11 +868,12 @@ size_t triada_ir_file_parse_ex(const char* text, size_t len, triada_ir_signal_t*
         size_t key_len = (size_t)(colon - ln.s);
         ir_trim(&key, &key_len);
         const char* val = colon + 1;
-        size_t val_len = ln.len - key_len - 1;
+        size_t val_len = (size_t)((ln.s + ln.len) - val);
         ir_trim(&val, &val_len);
 
         if (ir_ieq_n(key, key_len, "Filetype")) {
-            header_type = ir_ieq_n(val, val_len, "IR signals file");
+            header_type = ir_ieq_n(val, val_len, "IR signals file") ||
+                          ir_ieq_n(val, val_len, "IR library file");
         } else if (ir_ieq_n(key, key_len, "Version")) {
             header_ver = ir_ieq_n(val, val_len, "1");
         } else if (ir_ieq_n(key, key_len, "name")) {
@@ -962,6 +963,175 @@ triada_ir_signal_t* triada_ir_file_parse_alloc(const char* text, size_t len, siz
         cap *= 2;
         if (cap > 4096) return NULL; /* absurd file, refuse */
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* IR library scanning (universal remotes)                             */
+/* ------------------------------------------------------------------ */
+
+size_t triada_ir_lib_find(const char* text, size_t len, const char* name, size_t* offsets,
+                          size_t max) {
+    if (!text || !name || name[0] == '\0') return 0;
+    size_t name_len = strlen(name);
+    size_t found = 0;
+    bool header_type = false;
+    bool header_ver = false;
+    bool header_ok = false;
+
+    const char* pos = text;
+    const char* end = text + len;
+    ir_line_t ln;
+    while (ir_next_line(&pos, end, &ln)) {
+        if (ln.len == 0 || ln.s[0] == '#') continue;
+        const char* colon = memchr(ln.s, ':', ln.len);
+        if (!colon) continue;
+        const char* key = ln.s;
+        size_t key_len = (size_t)(colon - ln.s);
+        ir_trim(&key, &key_len);
+        const char* val = colon + 1;
+        size_t val_len = (size_t)((ln.s + ln.len) - val);
+        ir_trim(&val, &val_len);
+
+        if (ir_ieq_n(key, key_len, "Filetype")) {
+            header_type = ir_ieq_n(val, val_len, "IR signals file") ||
+                          ir_ieq_n(val, val_len, "IR library file");
+        } else if (ir_ieq_n(key, key_len, "Version")) {
+            header_ver = ir_ieq_n(val, val_len, "1");
+        } else if (ir_ieq_n(key, key_len, "name")) {
+            if (!header_ok) {
+                header_ok = header_type && header_ver;
+                if (!header_ok) break;
+            }
+            if (val_len == name_len && memcmp(val, name, name_len) == 0) {
+                if (offsets && found < max) offsets[found] = (size_t)(ln.s - text);
+                ++found;
+            }
+        }
+    }
+    return found;
+}
+
+bool triada_ir_lib_read(const char* text, size_t len, size_t offset, triada_ir_signal_t* out) {
+    if (!text || !out || offset >= len) return false;
+    triada_ir_signal_init(out);
+
+    triada_ir_signal_t cur;
+    triada_ir_signal_init(&cur);
+    bool cur_active = false;
+    bool has_proto = false;
+    bool has_addr = false;
+    bool has_cmd = false;
+    bool has_freq = false;
+    bool has_duty = false;
+
+    const char* pos = text + offset;
+    const char* end = text + len;
+    ir_line_t ln;
+    while (ir_next_line(&pos, end, &ln)) {
+        if (ln.len == 0 || ln.s[0] == '#') continue;
+        const char* colon = memchr(ln.s, ':', ln.len);
+        if (!colon) continue;
+        const char* key = ln.s;
+        size_t key_len = (size_t)(colon - ln.s);
+        ir_trim(&key, &key_len);
+        const char* val = colon + 1;
+        size_t val_len = (size_t)((ln.s + ln.len) - val);
+        ir_trim(&val, &val_len);
+
+        if (ir_ieq_n(key, key_len, "name")) {
+            if (cur_active) break; /* next entry starts here */
+            ir_strncpy(cur.name, IR_NAME_CAP, val, val_len);
+            cur_active = true;
+        } else if (cur_active && ir_ieq_n(key, key_len, "type")) {
+            if (ir_ieq_n(val, val_len, "parsed")) {
+                cur.type = TRIADA_IR_TYPE_PARSED;
+            } else if (ir_ieq_n(val, val_len, "raw")) {
+                cur.type = TRIADA_IR_TYPE_RAW;
+            } else {
+                cur.type = (triada_ir_type_t)-1;
+            }
+        } else if (cur_active && ir_ieq_n(key, key_len, "protocol")) {
+            ir_strncpy(cur.protocol, IR_PROTO_CAP, val, val_len);
+            has_proto = true;
+        } else if (cur_active && ir_ieq_n(key, key_len, "address")) {
+            has_addr = ir_parse_hex_u32(val, val_len, &cur.address);
+        } else if (cur_active && ir_ieq_n(key, key_len, "command")) {
+            has_cmd = ir_parse_hex_u32(val, val_len, &cur.command);
+        } else if (cur_active && ir_ieq_n(key, key_len, "frequency")) {
+            uint32_t f = 0;
+            has_freq = ir_parse_u32(val, val_len, &f);
+            if (has_freq) cur.frequency = (f > 65535u) ? 65535u : (uint16_t)f;
+        } else if (cur_active && ir_ieq_n(key, key_len, "duty_cycle")) {
+            has_duty = ir_parse_float(val, val_len, &cur.duty_cycle);
+            if (has_duty && (cur.duty_cycle <= 0.0f || cur.duty_cycle > 1.0f)) {
+                cur.duty_cycle = 0.33f;
+            }
+        } else if (cur_active && ir_ieq_n(key, key_len, "data")) {
+            uint16_t* arr = NULL;
+            size_t n = 0;
+            if (ir_parse_data(val, val_len, &arr, &n)) {
+                free(cur.raw);
+                cur.raw = arr;
+                cur.raw_count = n;
+            }
+        }
+    }
+    if (!cur_active) return false;
+
+    size_t stored = 0;
+    size_t skipped = 0;
+    if (!ir_finalize(&cur, has_proto, has_addr, has_cmd, has_freq, has_duty, out, 1, &stored,
+                     &skipped) ||
+        stored != 1) {
+        triada_ir_signal_init(out);
+        return false;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Universal remote catalogue (Momentum scenes/infrared_scene_universal_*) */
+/* ------------------------------------------------------------------ */
+
+static const char* const k_univ_btns_tv[] = {"Power", "Mute", "Vol_up", "Ch_next", "Vol_dn", "Ch_prev"};
+static const char* const k_univ_btns_audio[] = {"Power", "Mute", "Play", "Pause",
+                                                "Prev", "Next", "Vol_dn", "Vol_up"};
+static const char* const k_univ_btns_projector[] = {"Power", "Mute", "Vol_up",
+                                                    "Vol_dn", "Play", "Pause"};
+static const char* const k_univ_btns_leds[] = {"Power_on", "Power_off", "Brightness_up",
+                                               "Brightness_dn", "Red", "Green", "Blue", "White"};
+static const char* const k_univ_btns_fan[] = {"Power", "Mode", "Speed_up",
+                                              "Speed_dn", "Rotate", "Timer"};
+static const char* const k_univ_btns_ac[] = {"Off", "Dh", "Cool_hi", "Heat_hi", "Cool_lo", "Heat_lo"};
+static const char* const k_univ_btns_bluray[] = {"Power", "Eject", "Play", "Pause",
+                                                 "Fast_ba", "Fast_fo", "Ok", "Subtitle"};
+static const char* const k_univ_btns_monitor[] = {"POWER", "SOURCE", "MENU", "EXIT"};
+static const char* const k_univ_btns_sign[] = {"POWER", "SOURCE", "PLAY", "STOP"};
+
+#define IR_UNIV_CAT(file_, title_, arr_) \
+    { file_, title_, sizeof(arr_) / sizeof((arr_)[0]), arr_ }
+
+static const triada_ir_universal_category_t k_univ_categories[] = {
+    IR_UNIV_CAT("tv.ir", "TVs", k_univ_btns_tv),
+    IR_UNIV_CAT("audio.ir", "Audio", k_univ_btns_audio),
+    IR_UNIV_CAT("projectors.ir", "Projectors", k_univ_btns_projector),
+    IR_UNIV_CAT("leds.ir", "LEDs", k_univ_btns_leds),
+    IR_UNIV_CAT("fans.ir", "Fans", k_univ_btns_fan),
+    IR_UNIV_CAT("ac.ir", "ACs", k_univ_btns_ac),
+    IR_UNIV_CAT("bluray_dvd.ir", "Blu-ray/DVD", k_univ_btns_bluray),
+    IR_UNIV_CAT("monitor.ir", "Monitors", k_univ_btns_monitor),
+    IR_UNIV_CAT("digital_sign.ir", "Digital Signs", k_univ_btns_sign),
+};
+
+#undef IR_UNIV_CAT
+
+size_t triada_ir_universal_count(void) {
+    return sizeof(k_univ_categories) / sizeof(k_univ_categories[0]);
+}
+
+const triada_ir_universal_category_t* triada_ir_universal_get(size_t index) {
+    if (index >= triada_ir_universal_count()) return NULL;
+    return &k_univ_categories[index];
 }
 
 /* ------------------------------------------------------------------ */

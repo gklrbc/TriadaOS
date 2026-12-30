@@ -84,7 +84,8 @@ void triada_ir_hw_init(void) {
 /* TX (GPIO17)                                                         */
 /* ------------------------------------------------------------------ */
 
-#define IR_TX_MAX_SYMBOLS 600
+/* Enough RMT symbols for a full Flipper-limit RAW signal (1024 timings). */
+#define IR_TX_MAX_SYMBOLS 1100
 
 typedef struct {
     rmt_symbol_word_t* symbols;

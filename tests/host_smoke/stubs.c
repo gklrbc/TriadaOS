@@ -750,6 +750,74 @@ size_t triada_ir_file_parse(const char* text, size_t len, triada_ir_signal_t* ou
     return triada_ir_file_parse_ex(text, len, out, max, NULL);
 }
 void triada_ir_signal_free(triada_ir_signal_t* sig) { if(sig) { memset(sig, 0, sizeof(*sig)); } }
+
+/* Universal remotes: tiny synthetic library so the smoke tour drives the
+ * scan / brute-force screens. */
+static const char k_stub_univ_lib[] =
+    "Filetype: IR library file\n"
+    "Version: 1\n"
+    "#\n"
+    "name: Power\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 08 00 00 00\n"
+    "#\n"
+    "name: Power\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 09 00 00 00\n"
+    "#\n"
+    "name: Mute\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 0A 00 00 00\n"
+    "#\n"
+    "name: Power\ntype: parsed\nprotocol: NECext\naddress: 04 00 00 00\ncommand: 0B 00 00 00\n";
+static const char* const k_stub_univ_tv_btns[] = {"Power", "Mute", "Fade"};
+static const char* const k_stub_univ_audio_btns[] = {"Power"};
+static const triada_ir_universal_category_t k_stub_univ_cats[] = {
+    {"tv.ir", "TVs", 3, k_stub_univ_tv_btns},
+    {"audio.ir", "Audio", 1, k_stub_univ_audio_btns},
+};
+size_t triada_ir_universal_count(void) { return sizeof(k_stub_univ_cats) / sizeof(k_stub_univ_cats[0]); }
+const triada_ir_universal_category_t* triada_ir_universal_get(size_t index) {
+    if(index >= triada_ir_universal_count()) return NULL;
+    return &k_stub_univ_cats[index];
+}
+bool triada_ir_universal_asset(const char* file, const char** data, size_t* len) {
+    if(!file || strcmp(file, "tv.ir") != 0) return false;
+    if(data) *data = k_stub_univ_lib;
+    if(len) *len = sizeof(k_stub_univ_lib) - 1;
+    return true;
+}
+size_t triada_ir_lib_find(const char* text, size_t len, const char* name, size_t* offsets, size_t max) {
+    if(!text || !name) return 0;
+    size_t nlen = strlen(name), found = 0;
+    for(size_t i = 0; i < len; ) {
+        size_t line_end = i;
+        while(line_end < len && text[line_end] != '\n') line_end++;
+        if(line_end - i > 5 && memcmp(text + i, "name:", 5) == 0) {
+            size_t s = i + 5, e = line_end;
+            while(s < e && (text[s] == ' ' || text[s] == '\t')) s++;
+            while(e > s && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r')) e--;
+            if(e - s == nlen && memcmp(text + s, name, nlen) == 0) {
+                if(offsets && found < max) offsets[found] = i;
+                found++;
+            }
+        }
+        i = line_end < len ? line_end + 1 : len;
+    }
+    return found;
+}
+bool triada_ir_lib_read(const char* text, size_t len, size_t offset, triada_ir_signal_t* out) {
+    if(!text || !out || offset >= len) return false;
+    memset(out, 0, sizeof(*out));
+    out->type = TRIADA_IR_TYPE_PARSED;
+    snprintf(out->protocol, sizeof(out->protocol), "NEC");
+    out->address = 4;
+    out->command = 8 + (uint32_t)(offset % 64);
+    out->frequency = 38000;
+    out->duty_cycle = 0.33f;
+    size_t j = offset;
+    while(j < len && text[j] != '\n' && j - offset < sizeof(out->name) - 1) {
+        out->name[j - offset] = text[j];
+        j++;
+    }
+    out->name[j - offset] = '\0';
+    return true;
+}
+
 bool triada_ir_jammer_start(uint32_t carrier_hz, bool modulated) { (void)carrier_hz; (void)modulated; return true; }
 void triada_ir_jammer_stop(void) {}
 

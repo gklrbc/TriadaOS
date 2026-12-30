@@ -54,7 +54,11 @@ press Reset while holding UP.
   network scan, deauth.
 - **BLE**: device scan, BLE spam.
 - **IR**: learn/save/send (NEC, NECext, Samsung32, SIRC, RC5/RC5X, RC6, RAW), Flipper `.ir`
-  library on SD (`/ext/infrared/`), IR jammer (active-high blaster LEDs, parked off in idle).
+  library on SD (`/ext/infrared/`) - selecting a saved signal transmits it immediately (hold
+  SEL for the details card), **Universal remotes** (full Momentum port: TVs, Audio, Projectors,
+  LEDs, Fans, ACs, Blu-ray/DVD, Monitors, Digital Signs; the 9 `.ir` databases are baked into
+  the firmware, SEL on a button brute-forces every matching remote with pause / step / resend),
+  IR jammer (active-high blaster LEDs, parked off in idle).
 - **Files**: SD browser with text / hex preview of files (first 1 KB).
 - **System**: menu with vector icons, theme picker, USB log level (off/error/warn/info/debug),
   low-battery warning + auto sleep.

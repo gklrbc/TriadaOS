@@ -335,19 +335,53 @@ static void tour_ir(void) {
     advance(300);
     k_ok(); /* first .ir -> signals list */
     advance(300);
-    k_ok(); /* signal detail */
+    k_ok(); /* SEL now sends the highlighted signal right away */
     advance(150);
-    k_ok(); /* replay */
-    advance(150);
-    k_oklong(); /* analyze */
+    k_oklong(); /* hold SEL still opens the details card */
     advance(300);
+    k_ok(); /* send from details */
+    advance(150);
     k_back();
     advance(260);
     k_back();
     advance(260);
     k_back();
     advance(260);
-    /* IR jammer */
+    /* Universal remotes (synthetic TV library: Power x3, Mute x1, Fade x0) */
+    k_down();
+    k_ok(); /* Universal remotes -> categories */
+    advance(300);
+    k_ok(); /* TVs -> buttons */
+    advance(300);
+    k_ok(); /* Power -> brute-force test screen */
+    advance(1000); /* auto-scan sends the first candidates */
+    k_ok(); /* pause */
+    advance(150);
+    k_down(); /* next candidate + send */
+    k_left(); /* previous candidate + send */
+    k_right(); /* next candidate + send */
+    k_ok(); /* resend current */
+    advance(150);
+    k_up(); /* resume auto-scan */
+    advance(1000);
+    k_back(); /* -> buttons */
+    advance(260);
+    k_down();
+    k_down();
+    k_ok(); /* Fade has no signals -> toast */
+    advance(200);
+    k_back(); /* -> categories */
+    advance(260);
+    k_down();
+    k_ok(); /* Audio -> buttons (asset missing -> all zero) */
+    advance(300);
+    k_ok(); /* toast No signals */
+    advance(200);
+    k_back();
+    advance(260);
+    k_back();
+    advance(260);
+    /* IR jammer (root selection is still on Universal) */
     k_down();
     k_ok(); /* IR jammer screen */
     advance(300);

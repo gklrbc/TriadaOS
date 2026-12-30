@@ -365,3 +365,43 @@
   `triadaos_merged.bin` 1 397 344 Б, SHA-256
   `EED0801DB764053A2FD0A3E8B5C0E46C4B14717D8DA0C08622655441B2B5752A` (залито на SD
   `F:\firmware\triadaos_merged.bin`).
+
+### Десятый раунд (30.12): Universal remotes из Momentum + мгновенная отправка Saved IR
+- **Saved remotes (.ir)**: SEL на сигнале сразу отправляет его (без плашки подробностей);
+  подробности (протокол/адрес/команда/RAW/несущая) остались на удержании SEL.
+- **Universal remotes** (полный порт `infrared_scene_universal*` + `infrared_scene_universal_common.c`):
+  - 9 категорий как в Momentum: TVs, Audio, Projectors, LEDs, Fans, ACs, Blu-ray/DVD, Monitors,
+    Digital Signs — с теми же наборами кнопок (`Power/Mute/Vol_up/Ch_next/Vol_dn/Ch_prev`, ...,
+    `Off/Dh/Cool_hi/Heat_hi/Cool_lo/Heat_lo`, `Fast_ba/Fast_fo/Ok/Subtitle`, ...).
+  - Библиотеки `ac.ir, audio.ir, bluray_dvd.ir, digital_sign.ir, fans.ir, leds.ir, monitor.ir,
+    projectors.ir, tv.ir` (1 035 459 Б) скопированы из Momentum и вшиты в прошивку
+    (`target_add_binary_data` → `.rodata.embedded`, без SD); доступ через
+    `triada_ir_universal_asset()`.
+  - Экран категорий (кол-во пультов по первой кнопке) → экран кнопок (кол-во сигналов) →
+    брутфорс-экран: каждые 800 мс отправляется очередной кандидат из библиотеки, прогресс-бар и
+    счётчик `N / M`, SEL — пауза; на паузе SEL — повторная отправка, DOWN/RIGHT — следующий,
+    LEFT — предыдущий, UP — продолжить авто-скан; в конце `Scan complete`, SEL — заново.
+  - Ядро: `triada_ir_file_parse_ex` принимает заголовок `IR library file`; новые
+    `triada_ir_lib_find()` (смещения записей по имени кнопки) и `triada_ir_lib_read()`
+    (разбор одной записи с offset); лимит RAW поднят 512 → 1024 (Flipper/Momentum parity),
+    RMT TX буфер 1024 → 1100 символов (в библиотеках есть RAW до 959 таймингов).
+  - Неподдерживаемые протоколы (Kaseikyo/NEC42/Pioneer/RCA) пропускаются на этапе скана,
+    счётчики показывают только реально отправляемые сигналы (TV Power: 289 из 295).
+- Тесты: `triada_ir` — новые `test_library_parse` (заголовок library, find/read, точный матч,
+  RAW 600 таймингов) и `test_universal_catalogue` (все 9 категорий × кнопки против реальных
+  файлов: 3147 отправляемых сигналов); `host_smoke` ASan PASS (тур Saved: SEL=send, hold=details;
+  тур Universal: категории → кнопки → брутфорс пауза/шаг/повтор/резюм, пустая кнопка, категория
+  без ассета). Прошивка: `triadaos.bin` 0x233320 (~2.2 МБ, 45% запаса), merged
+  `triadaos_merged.bin` 2 437 920 Б, SHA-256
+  `2A132AD0E2F95F44F348D56118B82E557FA82E378CFAD57FDEA0FCF97D505299` (залито на SD
+  `F:\firmware\triadaos_merged.bin`).
+
+### Momentum: причина постоянного свечения ИК-модуля (отчёт субагента)
+- Momentum нигде не паркует GPIO17: `furi_hal_init_early()` паркует только CSN/CE, `furi_hal_init()`
+  IR не трогает; до первого TX пин висит как input с внутренним weak pull-up (IDF default) →
+  ключ Q1 открыт, светодиоды светятся и греются.
+- После каждой отправки `furi_hal_infrared_async_tx_wait_termination()` удаляет RMT-канал, а
+  `rmt_tx_del_channel()` в IDF 5.4.1 делает `gpio_output_disable()` + `esp_gpio_revoke()` →
+  GPIO17 снова floating/weak-PU. Полярность (`invert_out=false`) и `eot_level=0` корректны.
+- Минимальный фикс: парк GPIO17 в output LOW (1) в `furi_hal_init_early()` после блока NRF24_CE и
+  (2) в конце `furi_hal_infrared_async_tx_wait_termination()` после `ir_state = InfraredStateIdle`.

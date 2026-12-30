@@ -32,7 +32,7 @@ extern "C" {
 #define TRIADA_IR_RX_GPIO 18 /* IR receiver (demodulator output, idle low) */
 
 /* Safety limits. */
-#define TRIADA_IR_MAX_RAW_TIMINGS 512u /* max timings per RAW signal (Flipper parity) */
+#define TRIADA_IR_MAX_RAW_TIMINGS 1024u /* max timings per RAW signal (Flipper/Momentum parity) */
 #define TRIADA_IR_ENCODE_MAX 128u      /* timings enough for any single encoded frame */
 
 /* ------------------------------------------------------------------ */
@@ -138,6 +138,43 @@ triada_ir_signal_t* triada_ir_file_parse_alloc(const char* text, size_t len, siz
  * 0 if the buffer is too small (output content is undefined then). */
 size_t triada_ir_file_serialize(const triada_ir_signal_t* sigs, size_t count, char* out,
                                 size_t cap);
+
+/* ------------------------------------------------------------------ */
+/* IR libraries (universal remotes)                                    */
+/* ------------------------------------------------------------------ */
+
+/* A Flipper "IR library file" holds many remotes of one category stacked
+ * together, each entry tagged with the button it emulates ("name: Power").
+ * The parser above accepts both "IR signals file" and "IR library file". */
+
+/* Collect the byte offsets (relative to `text`) of every entry whose name
+ * equals `name` (exact, case-sensitive match). Up to `max` offsets are stored
+ * in `offsets` (may be NULL / 0 to only count); returns the total number of
+ * matching entries. */
+size_t triada_ir_lib_find(const char* text, size_t len, const char* name, size_t* offsets,
+                          size_t max);
+
+/* Parse one library entry whose "name:" line starts at `offset` (as returned
+ * by triada_ir_lib_find), stopping at the next entry or end of image. On
+ * success fills `out` (caller frees with triada_ir_signal_free) and returns
+ * true. Unsupported protocols / malformed entries return false. */
+bool triada_ir_lib_read(const char* text, size_t len, size_t offset, triada_ir_signal_t* out);
+
+/* Universal remote categories ported from Momentum's IR app: each category
+ * names an embedded library asset plus the button records it exposes. */
+typedef struct {
+    const char* file; /* asset name, e.g. "tv.ir" */
+    const char* title; /* menu label, e.g. "TVs" */
+    size_t button_count;
+    const char* const* buttons; /* record names inside the library */
+} triada_ir_universal_category_t;
+
+size_t triada_ir_universal_count(void);
+const triada_ir_universal_category_t* triada_ir_universal_get(size_t index);
+
+/* Read-only access to a universal library asset baked into the firmware
+ * (implemented in src/triada_ir_assets.c). Returns false when unknown. */
+bool triada_ir_universal_asset(const char* file, const char** data, size_t* len);
 
 /* ------------------------------------------------------------------ */
 /* Protocol <-> timings                                                */

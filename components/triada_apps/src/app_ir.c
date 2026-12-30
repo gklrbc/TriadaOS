@@ -1,6 +1,7 @@
 /* Infrared app: learn a remote (RMT RX + protocol decode), resend/save to a
  * Flipper .ir library on SD (/ext/infrared), browse and transmit saved
- * signals, and the IR jammer (carrier / modulated). */
+ * signals, Universal remotes (Momentum IR libraries baked into flash, brute
+ * force per button) and the IR jammer (carrier / modulated). */
 
 #include "apps_internal.h"
 
@@ -95,12 +96,20 @@ static void ir_save_signal(TriadaUi* ui, triada_ir_signal_t* sig) {
 /* Root menu                                                                 */
 /* ------------------------------------------------------------------------- */
 
-enum { IR_ITEM_LEARN = 0, IR_ITEM_SAVED, IR_ITEM_JAMMER, IR_ITEM_LAST, IR_ITEM_COUNT };
+enum {
+    IR_ITEM_LEARN = 0,
+    IR_ITEM_SAVED,
+    IR_ITEM_UNIVERSAL,
+    IR_ITEM_JAMMER,
+    IR_ITEM_LAST,
+    IR_ITEM_COUNT
+};
 
 static TriadaList s_menu_list;
 
 static TriadaScreen* ir_learn_screen(void);
 static TriadaScreen* ir_files_screen(void);
+static TriadaScreen* ir_univ_cats_screen(void);
 static TriadaScreen* ir_jammer_screen(void);
 
 static void ir_menu_enter(TriadaScreen* scr, TriadaUi* ui) {
@@ -125,6 +134,9 @@ static bool ir_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
             return true;
         case IR_ITEM_SAVED:
             ui_push(ui, ir_files_screen(), +1);
+            return true;
+        case IR_ITEM_UNIVERSAL:
+            ui_push(ui, ir_univ_cats_screen(), +1);
             return true;
         case IR_ITEM_JAMMER:
             ui_push(ui, ir_jammer_screen(), +1);
@@ -158,6 +170,10 @@ static void ir_menu_row(
         break;
     case IR_ITEM_SAVED:
         snprintf(label, label_cap, "Saved remotes (.ir)");
+        value[0] = '\0';
+        break;
+    case IR_ITEM_UNIVERSAL:
+        snprintf(label, label_cap, "Universal remotes");
         value[0] = '\0';
         break;
     case IR_ITEM_JAMMER:
@@ -539,8 +555,19 @@ static bool ir_sigs_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Triada
         return true;
     }
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        /* SEL transmits the highlighted signal right away (no details card). */
         if(s_sig_count == 0) return true;
-        s_detail_idx = s_sigs_list.sel;
+        int sel = s_sigs_list.sel;
+        if(sel < 0 || sel >= s_sig_count) return true;
+        ir_send_sig(ui, &s_sigs[sel]);
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+        /* Hold SEL still opens the details card (protocol / address / raw). */
+        if(s_sig_count == 0) return true;
+        int sel = s_sigs_list.sel;
+        if(sel < 0 || sel >= s_sig_count) return true;
+        s_detail_idx = sel;
         snprintf(s_detail_title, sizeof(s_detail_title), "%.18s", s_sigs[s_detail_idx].name);
         ui_push(ui, ir_detail_screen(), +1);
         return true;
@@ -592,7 +619,7 @@ static const TriadaScreenOps k_ir_sigs_ops = {
 static TriadaScreen k_ir_sigs = {
     .ops = &k_ir_sigs_ops,
     .title = "",
-    .hints = "UP/DW move   SEL details   hold UP back",
+    .hints = "SEL send  hold SEL details  hold UP back",
 };
 
 static TriadaScreen* ir_signals_screen(void) {
@@ -658,6 +685,461 @@ static TriadaScreen k_ir_detail = {
 static TriadaScreen* ir_detail_screen(void) {
     k_ir_detail.title = s_detail_title;
     return &k_ir_detail;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Universal remotes (Momentum universal libraries baked into the firmware)  */
+/* ------------------------------------------------------------------------- */
+
+#define IR_UNIV_MAX_CANDS 512
+#define IR_UNIV_STEP_MS 800u
+#define IR_UNIV_MAX_CATS 16
+
+static size_t s_univ_offsets[IR_UNIV_MAX_CANDS];
+static size_t s_univ_cat_counts[IR_UNIV_MAX_CATS];
+static uint16_t s_univ_btn_counts[8];
+static TriadaList s_univ_cat_list;
+static TriadaList s_univ_btn_list;
+static const triada_ir_universal_category_t* s_univ_cat;
+static char s_univ_title[48];
+static int s_univ_btn_idx;
+
+/* "Power_on" -> "Power on" for display. */
+static void ir_univ_pretty(const char* raw, char* out, size_t cap) {
+    if(!out || cap == 0) return;
+    size_t i = 0;
+    for(; raw && raw[i] && i + 1 < cap; i++) out[i] = raw[i] == '_' ? ' ' : raw[i];
+    out[i] = '\0';
+}
+
+/* Count the library entries for `name` the firmware can actually transmit
+ * (supported protocol / valid RAW entry); offsets are left in s_univ_offsets. */
+static size_t ir_univ_count(const char* data, size_t len, const char* name) {
+    size_t n = triada_ir_lib_find(data, len, name, s_univ_offsets, IR_UNIV_MAX_CANDS);
+    if(n > IR_UNIV_MAX_CANDS) n = IR_UNIV_MAX_CANDS;
+    size_t ok = 0;
+    for(size_t i = 0; i < n; i++) {
+        triada_ir_signal_t sig;
+        if(triada_ir_lib_read(data, len, s_univ_offsets[i], &sig)) {
+            triada_ir_signal_free(&sig);
+            ok++;
+        }
+    }
+    return ok;
+}
+
+/* ---- category list ---- */
+
+static TriadaScreen* ir_univ_btns_screen(void);
+static TriadaScreen* ir_univ_test_screen(void);
+static TriadaScreen k_ir_univ_btns;
+static TriadaScreen k_ir_univ_test;
+
+static void ir_univ_cats_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    size_t nc = triada_ir_universal_count();
+    if(nc > IR_UNIV_MAX_CATS) nc = IR_UNIV_MAX_CATS;
+    for(size_t i = 0; i < nc; i++) {
+        const triada_ir_universal_category_t* cat = triada_ir_universal_get(i);
+        const char* data = NULL;
+        size_t len = 0;
+        s_univ_cat_counts[i] = 0;
+        if(cat && cat->button_count > 0 && triada_ir_universal_asset(cat->file, &data, &len)) {
+            s_univ_cat_counts[i] = ir_univ_count(data, len, cat->buttons[0]);
+        }
+    }
+    ui_list_init(&s_univ_cat_list, (int)nc, apps_rows(ui));
+    ui->dirty = true;
+}
+
+static bool ir_univ_cats_input(
+    TriadaScreen* scr,
+    TriadaUi* ui,
+    TriadaKey key,
+    TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_univ_cat_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_univ_cat_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        if(s_univ_cat_list.count <= 0) return true;
+        s_univ_cat = triada_ir_universal_get((size_t)s_univ_cat_list.sel);
+        if(!s_univ_cat) return true;
+        snprintf(s_univ_title, sizeof(s_univ_title), "%s", s_univ_cat->title);
+        ui_push(ui, ir_univ_btns_screen(), +1);
+        return true;
+    }
+    return false;
+}
+
+static void ir_univ_cats_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    TriadaUi* ui = (TriadaUi*)ctx;
+    (void)selected;
+    const triada_ir_universal_category_t* cat = triada_ir_universal_get((size_t)index);
+    if(!cat) {
+        label[0] = '\0';
+        value[0] = '\0';
+        return;
+    }
+    snprintf(label, label_cap, "%s", cat->title);
+    if(index >= 0 && index < IR_UNIV_MAX_CATS && s_univ_cat_counts[index] > 0) {
+        snprintf(value, value_cap, "%u sets", (unsigned)s_univ_cat_counts[index]);
+        *value_color = ui->th->accent_hi;
+    } else {
+        snprintf(value, value_cap, "-");
+        *value_color = ui->th->dim;
+    }
+}
+
+static void ir_univ_cats_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    TriadaRect r = ui_content_rect(ui);
+    r.y += 4;
+    r.h -= 4;
+    ui_list_draw(c, ui->th, r, &s_univ_cat_list, ir_univ_cats_row, ui);
+}
+
+static const TriadaScreenOps k_ir_univ_cats_ops = {
+    .name = "ir-univ-cats",
+    .enter = ir_univ_cats_enter,
+    .input = ir_univ_cats_input,
+    .draw = ir_univ_cats_draw,
+};
+
+static TriadaScreen k_ir_univ_cats = {
+    .ops = &k_ir_univ_cats_ops,
+    .title = "Universal remotes",
+    .hints = "UP/DW move   SEL open   hold UP back",
+};
+
+static TriadaScreen* ir_univ_cats_screen(void) {
+    return &k_ir_univ_cats;
+}
+
+/* ---- buttons of one category ---- */
+
+static void ir_univ_btns_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    int nb = 0;
+    if(s_univ_cat) {
+        const char* data = NULL;
+        size_t len = 0;
+        bool have = triada_ir_universal_asset(s_univ_cat->file, &data, &len);
+        nb = (int)s_univ_cat->button_count;
+        if(nb > 8) nb = 8;
+        for(int i = 0; i < nb; i++) {
+            s_univ_btn_counts[i] =
+                have ? (uint16_t)ir_univ_count(data, len, s_univ_cat->buttons[i]) : 0;
+        }
+    }
+    ui_list_init(&s_univ_btn_list, nb, apps_rows(ui));
+    k_ir_univ_btns.title = s_univ_title;
+    ui->dirty = true;
+}
+
+static bool ir_univ_btns_input(
+    TriadaScreen* scr,
+    TriadaUi* ui,
+    TriadaKey key,
+    TriadaKeyEvent ev) {
+    (void)scr;
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_UP) {
+        if(ui_list_move(&s_univ_btn_list, -1, false)) ui->dirty = true;
+        return true;
+    }
+    if((ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT) && key == TRIADA_KEY_DOWN) {
+        if(ui_list_move(&s_univ_btn_list, +1, false)) ui->dirty = true;
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        int sel = s_univ_btn_list.sel;
+        if(sel < 0 || sel >= s_univ_btn_list.count || sel >= 8) return true;
+        if(s_univ_btn_counts[sel] == 0) {
+            triada_ui_toast(ui, "No signals for this button");
+            return true;
+        }
+        s_univ_btn_idx = sel;
+        ui_push(ui, ir_univ_test_screen(), +1);
+        return true;
+    }
+    return false;
+}
+
+static void ir_univ_btns_row(
+    void* ctx,
+    int index,
+    bool selected,
+    char* label,
+    size_t label_cap,
+    char* value,
+    size_t value_cap,
+    uint16_t* value_color) {
+    TriadaUi* ui = (TriadaUi*)ctx;
+    (void)selected;
+    if(!s_univ_cat || index < 0 || (size_t)index >= s_univ_cat->button_count || index >= 8) return;
+    char pretty[32];
+    ir_univ_pretty(s_univ_cat->buttons[index], pretty, sizeof(pretty));
+    snprintf(label, label_cap, "%s", pretty);
+    snprintf(value, value_cap, "%u", (unsigned)s_univ_btn_counts[index]);
+    *value_color = s_univ_btn_counts[index] > 0 ? ui->th->accent_hi : ui->th->dim;
+}
+
+static void ir_univ_btns_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    TriadaRect r = ui_content_rect(ui);
+    r.y += 4;
+    r.h -= 4;
+    ui_list_draw(c, ui->th, r, &s_univ_btn_list, ir_univ_btns_row, ui);
+}
+
+static const TriadaScreenOps k_ir_univ_btns_ops = {
+    .name = "ir-univ-btns",
+    .enter = ir_univ_btns_enter,
+    .input = ir_univ_btns_input,
+    .draw = ir_univ_btns_draw,
+};
+
+static TriadaScreen k_ir_univ_btns = {
+    .ops = &k_ir_univ_btns_ops,
+    .title = "",
+    .hints = "UP/DW move   SEL test   hold UP back",
+};
+
+static TriadaScreen* ir_univ_btns_screen(void) {
+    return &k_ir_univ_btns;
+}
+
+/* ---- brute-force test: send every library signal for the button ---- */
+
+enum { IR_UNIV_BF_RUN = 0, IR_UNIV_BF_PAUSE, IR_UNIV_BF_DONE };
+
+static const char* s_bf_btn_name;
+static char s_bf_btn_label[32];
+static char s_bf_title[48];
+static char s_bf_proto[16];
+static const char* s_bf_data;
+static size_t s_bf_len;
+static int s_bf_count;
+static int s_bf_idx;
+static uint8_t s_bf_state;
+static bool s_bf_need_send;
+static uint32_t s_bf_next_ms;
+
+static void ir_univ_bf_hints(void) {
+    if(s_bf_state == IR_UNIV_BF_RUN) {
+        k_ir_univ_test.hints = "SEL pause   hold UP back";
+    } else if(s_bf_state == IR_UNIV_BF_PAUSE) {
+        k_ir_univ_test.hints = "SEL send DW/LEFT step UP resume hold UP back";
+    } else {
+        k_ir_univ_test.hints = "SEL restart   hold UP back";
+    }
+}
+
+static bool ir_univ_bf_send(int idx) {
+    if(!s_bf_data || idx < 0 || idx >= s_bf_count) return false;
+    triada_ir_signal_t sig;
+    triada_ir_signal_init(&sig);
+    bool ok = triada_ir_lib_read(s_bf_data, s_bf_len, s_univ_offsets[idx], &sig);
+    if(ok) {
+        snprintf(s_bf_proto, sizeof(s_bf_proto), "%s", sig.protocol);
+        ok = triada_ir_tx_send_signal(&sig, ir_repeats(&sig));
+        triada_ir_signal_free(&sig);
+    }
+    return ok;
+}
+
+static void ir_univ_bf_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    s_bf_count = 0;
+    s_bf_idx = 0;
+    s_bf_need_send = false;
+    s_bf_next_ms = 0;
+    s_bf_proto[0] = '\0';
+    s_bf_state = IR_UNIV_BF_RUN;
+    s_bf_data = NULL;
+    s_bf_len = 0;
+    s_bf_btn_name = NULL;
+    s_bf_btn_label[0] = '\0';
+
+    if(s_univ_cat && s_univ_btn_idx >= 0 && (size_t)s_univ_btn_idx < s_univ_cat->button_count) {
+        s_bf_btn_name = s_univ_cat->buttons[s_univ_btn_idx];
+        ir_univ_pretty(s_bf_btn_name, s_bf_btn_label, sizeof(s_bf_btn_label));
+        snprintf(s_bf_title, sizeof(s_bf_title), "%.16s: %.24s", s_univ_cat->title, s_bf_btn_label);
+        if(triada_ir_universal_asset(s_univ_cat->file, &s_bf_data, &s_bf_len)) {
+            size_t n = triada_ir_lib_find(
+                s_bf_data, s_bf_len, s_bf_btn_name, s_univ_offsets, IR_UNIV_MAX_CANDS);
+            if(n > IR_UNIV_MAX_CANDS) n = IR_UNIV_MAX_CANDS;
+            int kept = 0;
+            for(size_t i = 0; i < n; i++) {
+                triada_ir_signal_t sig;
+                if(triada_ir_lib_read(s_bf_data, s_bf_len, s_univ_offsets[i], &sig)) {
+                    triada_ir_signal_free(&sig);
+                    s_univ_offsets[kept++] = s_univ_offsets[i];
+                }
+            }
+            s_bf_count = kept;
+        }
+    } else {
+        snprintf(s_bf_title, sizeof(s_bf_title), "Universal");
+    }
+    if(s_bf_count > 0) s_bf_need_send = true;
+    k_ir_univ_test.title = s_bf_title;
+    ir_univ_bf_hints();
+    ui->dirty = true;
+}
+
+static void ir_univ_bf_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    s_bf_count = 0;
+    s_bf_data = NULL;
+    s_bf_len = 0;
+    s_bf_need_send = false;
+}
+
+static bool ir_univ_bf_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(s_bf_count <= 0 || s_bf_state != IR_UNIV_BF_RUN) return false;
+    if(!s_bf_need_send && (int32_t)(now_ms - s_bf_next_ms) < 0) return false;
+    if(s_bf_need_send) {
+        s_bf_need_send = false;
+    } else if(s_bf_idx + 1 < s_bf_count) {
+        s_bf_idx++;
+    } else {
+        s_bf_state = IR_UNIV_BF_DONE;
+        ir_univ_bf_hints();
+        triada_ui_toast(ui, "Scan complete");
+        ui->dirty = true;
+        return true;
+    }
+    ir_univ_bf_send(s_bf_idx);
+    s_bf_next_ms = now_ms + IR_UNIV_STEP_MS;
+    ui->dirty = true;
+    return true;
+}
+
+static bool ir_univ_bf_input(
+    TriadaScreen* scr,
+    TriadaUi* ui,
+    TriadaKey key,
+    TriadaKeyEvent ev) {
+    (void)scr;
+    if(s_bf_count <= 0) return false;
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        if(s_bf_state == IR_UNIV_BF_RUN) {
+            s_bf_state = IR_UNIV_BF_PAUSE;
+        } else if(s_bf_state == IR_UNIV_BF_PAUSE) {
+            bool ok = ir_univ_bf_send(s_bf_idx);
+            triada_ui_toast(ui, ok ? "Sent" : "Send failed");
+        } else {
+            s_bf_idx = 0;
+            s_bf_state = IR_UNIV_BF_RUN;
+            s_bf_need_send = true;
+        }
+        ir_univ_bf_hints();
+        ui->dirty = true;
+        return true;
+    }
+    if(s_bf_state == IR_UNIV_BF_RUN) return false;
+    if(key == TRIADA_KEY_UP && ev == TRIADA_KEY_SHORT) {
+        if(s_bf_state == IR_UNIV_BF_DONE) {
+            s_bf_state = IR_UNIV_BF_PAUSE;
+        } else {
+            s_bf_state = IR_UNIV_BF_RUN;
+            s_bf_idx = (s_bf_idx + 1 < s_bf_count) ? (s_bf_idx + 1) : 0;
+            s_bf_need_send = true;
+        }
+        ir_univ_bf_hints();
+        ui->dirty = true;
+        return true;
+    }
+    if((key == TRIADA_KEY_DOWN || key == TRIADA_KEY_RIGHT || key == TRIADA_KEY_LEFT) &&
+       (ev == TRIADA_KEY_SHORT || ev == TRIADA_KEY_REPEAT)) {
+        if(s_bf_state == IR_UNIV_BF_DONE) s_bf_state = IR_UNIV_BF_PAUSE;
+        int step = (key == TRIADA_KEY_LEFT) ? -1 : +1;
+        s_bf_idx = (s_bf_idx + step + s_bf_count) % s_bf_count;
+        ir_univ_bf_send(s_bf_idx);
+        ir_univ_bf_hints();
+        ui->dirty = true;
+        return true;
+    }
+    return false;
+}
+
+static void ir_univ_bf_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 10, y = r.y + 6, w = TRIADA_SCREEN_W - 20, h = r.h - 12;
+    gfx_fill_round_rect(c, x, y, w, h, th->radius, th->surface);
+    gfx_round_frame(c, x, y, w, h, th->radius, th->border);
+    if(s_bf_count <= 0) {
+        const char* msg = "No signals for this button";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, y + h / 2 - 8,
+                 msg, th->font_text, th->red);
+        return;
+    }
+    const char* badge = s_bf_state == IR_UNIV_BF_RUN     ? "SCANNING"
+                        : s_bf_state == IR_UNIV_BF_PAUSE ? "PAUSED"
+                                                         : "DONE";
+    uint16_t bcol = s_bf_state == IR_UNIV_BF_RUN     ? th->green
+                    : s_bf_state == IR_UNIV_BF_PAUSE ? th->yellow
+                                                     : th->dim;
+    gfx_text(c, x + 12, y + 8, s_bf_btn_label, th->font_title, th->accent_hi);
+    gfx_text(c, x + w - 12 - gfx_text_width(badge, th->font_text), y + 10, badge, th->font_text,
+             bcol);
+    gfx_hline(c, x + 12, y + 30, w - 24, th->border);
+
+    char cnt[32];
+    snprintf(cnt, sizeof(cnt), "%d / %d", s_bf_idx + 1, s_bf_count);
+    gfx_text(c, x + 12, y + 38, cnt, th->font_title, th->text);
+    if(s_bf_proto[0]) {
+        char pr[32];
+        snprintf(pr, sizeof(pr), "Signal: %s", s_bf_proto);
+        gfx_text(c, x + 12, y + 60, pr, th->font_text, th->dim);
+    }
+    const int py = y + h - 22;
+    const int sw = w - 24;
+    gfx_fill_round_rect(c, x + 12, py, sw, 8, 3, th->border);
+    int pw = sw * (s_bf_idx + 1) / s_bf_count;
+    if(pw > 2) gfx_fill_round_rect(c, x + 12, py, pw, 8, 3, th->accent);
+    const char* st = s_bf_state == IR_UNIV_BF_RUN ? "testing - stop when the device reacts"
+                     : s_bf_state == IR_UNIV_BF_PAUSE
+                         ? "SEL resend  DW next  LEFT prev  UP resume"
+                         : "finished - SEL to restart";
+    gfx_text(c, x + 12, py - 16, st, th->font_text, th->muted);
+}
+
+static const TriadaScreenOps k_ir_univ_test_ops = {
+    .name = "ir-univ-test",
+    .enter = ir_univ_bf_enter,
+    .exit = ir_univ_bf_exit,
+    .input = ir_univ_bf_input,
+    .draw = ir_univ_bf_draw,
+    .tick = ir_univ_bf_tick,
+};
+
+static TriadaScreen k_ir_univ_test = {
+    .ops = &k_ir_univ_test_ops,
+    .title = "",
+    .hints = "SEL pause   hold UP back",
+};
+
+static TriadaScreen* ir_univ_test_screen(void) {
+    return &k_ir_univ_test;
 }
 
 /* ------------------------------------------------------------------------- */

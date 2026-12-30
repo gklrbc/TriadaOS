@@ -593,6 +593,144 @@ static void test_signal_helpers(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* IR libraries (universal remotes)                                    */
+/* ------------------------------------------------------------------ */
+
+static char* read_file_all(const char* path, size_t* out_len) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    return buf;
+}
+
+static void test_library_parse(void) {
+    static const char* lib =
+        "Filetype: IR library file\nVersion: 1\n#\n"
+        "name: Power\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 08 00 00 00\n#\n"
+        "name: Mute\ntype: parsed\nprotocol: RC6\naddress: 01 00 00 00\ncommand: 0A 00 00 00\n#\n"
+        "name: Power\ntype: parsed\nprotocol: NECext\naddress: 04 00 00 00\ncommand: 0B 00 00 00\n";
+    size_t len = strlen(lib);
+
+    /* Library header is accepted by the regular .ir parser too. */
+    triada_ir_signal_t sigs[4];
+    for (int i = 0; i < 4; ++i) triada_ir_signal_init(&sigs[i]);
+    size_t skipped = 0;
+    CHECK_EQ_I(triada_ir_file_parse_ex(lib, len, sigs, 4, &skipped), 3);
+    CHECK_EQ_I(skipped, 0);
+    CHECK(strcmp(sigs[0].name, "Power") == 0 && sigs[0].command == 0x08);
+    CHECK(strcmp(sigs[1].name, "Mute") == 0 && sigs[1].command == 0x0A);
+    CHECK(strcmp(sigs[2].protocol, "NECext") == 0 && sigs[2].command == 0x0B);
+    for (size_t i = 0; i < 3; ++i) triada_ir_signal_free(&sigs[i]);
+
+    size_t offs[4] = {0};
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "Power", offs, 4), 2);
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "Power", offs, 1), 2);
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "Mute", NULL, 0), 1);
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "Nope", offs, 4), 0);
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "power", offs, 4), 0); /* exact match */
+    CHECK_EQ_I(triada_ir_lib_find(NULL, len, "Power", offs, 4), 0);
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, NULL, offs, 4), 0);
+    static const char* no_hdr =
+        "name: Power\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 08 00 00 00\n";
+    CHECK_EQ_I(triada_ir_lib_find(no_hdr, strlen(no_hdr), "Power", offs, 4), 0);
+
+    CHECK_EQ_I(triada_ir_lib_find(lib, len, "Power", offs, 4), 2);
+    triada_ir_signal_t s;
+    triada_ir_signal_init(&s);
+    CHECK(triada_ir_lib_read(lib, len, offs[0], &s));
+    CHECK(strcmp(s.name, "Power") == 0 && s.type == TRIADA_IR_TYPE_PARSED);
+    CHECK(strcmp(s.protocol, "NEC") == 0 && s.address == 0x04 && s.command == 0x08);
+    triada_ir_signal_free(&s);
+    CHECK(triada_ir_lib_read(lib, len, offs[1], &s));
+    CHECK(strcmp(s.protocol, "NECext") == 0 && s.command == 0x0B && s.has_extended);
+    triada_ir_signal_free(&s);
+    CHECK(!triada_ir_lib_read(lib, len, len, &s));
+    CHECK(!triada_ir_lib_read(NULL, len, 0, &s));
+    CHECK(!triada_ir_lib_read(lib, len, 0, NULL));
+
+    /* RAW entry above the old 512 limit must parse (1024 parity). */
+    static const char* lib_raw =
+        "Filetype: IR library file\nVersion: 1\n#\nname: Big\n"
+        "type: raw\nfrequency: 38000\nduty_cycle: 0.33\ndata:";
+    size_t rl = strlen(lib_raw);
+    char rawbuf[8192];
+    memcpy(rawbuf, lib_raw, rl);
+    for (int i = 0; i < 600; ++i) {
+        int k = snprintf(rawbuf + rl, sizeof(rawbuf) - rl, "%s", i ? " 560" : " 9000");
+        if (k <= 0 || (size_t)k >= sizeof(rawbuf) - rl) break;
+        rl += (size_t)k;
+    }
+    rawbuf[rl++] = '\n';
+    rawbuf[rl] = '\0';
+    size_t roff[2] = {0};
+    CHECK_EQ_I(triada_ir_lib_find(rawbuf, rl, "Big", roff, 2), 1);
+    CHECK(triada_ir_lib_read(rawbuf, rl, roff[0], &s));
+    CHECK(s.type == TRIADA_IR_TYPE_RAW && s.raw_count == 600);
+    CHECK(s.raw != NULL && s.raw[0] == 9000 && s.raw[1] == 560);
+    triada_ir_signal_free(&s);
+}
+
+static void test_universal_catalogue(void) {
+    CHECK_EQ_I(triada_ir_universal_count(), 9);
+    CHECK(triada_ir_universal_get(9) == NULL);
+    CHECK(triada_ir_universal_get((size_t)-1) == NULL);
+    static const char* const titles[9] = {
+        "TVs", "Audio", "Projectors", "LEDs", "Fans",
+        "ACs", "Blu-ray/DVD", "Monitors", "Digital Signs"};
+    size_t total_entries = 0;
+    for (size_t c = 0; c < triada_ir_universal_count(); ++c) {
+        const triada_ir_universal_category_t* cat = triada_ir_universal_get(c);
+        CHECK(cat != NULL);
+        if (!cat) continue;
+        CHECK(strcmp(cat->title, titles[c]) == 0);
+        CHECK(cat->file != NULL && strstr(cat->file, ".ir") != NULL);
+        CHECK(cat->button_count > 0 && cat->buttons != NULL);
+        char path[256];
+        snprintf(path, sizeof(path), "../../components/triada_ir/assets/%s", cat->file);
+        size_t flen = 0;
+        char* text = read_file_all(path, &flen);
+        CHECK(text != NULL);
+        if (!text) continue;
+        for (size_t b = 0; b < cat->button_count; ++b) {
+            size_t offs[600];
+            size_t got = triada_ir_lib_find(text, flen, cat->buttons[b], offs, 600);
+            CHECK(got > 0);
+            size_t ok = 0;
+            for (size_t i = 0; i < got; ++i) {
+                triada_ir_signal_t sig;
+                if (triada_ir_lib_read(text, flen, offs[i], &sig)) {
+                    ok++;
+                    triada_ir_signal_free(&sig);
+                }
+            }
+            CHECK(ok > 0);
+            total_entries += ok;
+        }
+        free(text);
+    }
+    /* Every universal button of every Momentum library is usable. */
+    CHECK_EQ_I(total_entries, 3147);
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     test_parse_sample();
@@ -608,6 +746,8 @@ int main(void) {
     test_invalid();
     test_protocol_meta();
     test_signal_helpers();
+    test_library_parse();
+    test_universal_catalogue();
 
     if (g_fail == 0) {
         printf("ALL IR CORE TESTS PASSED\n");
