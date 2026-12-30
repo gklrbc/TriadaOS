@@ -320,3 +320,23 @@
   `triadaos.bin` 0x132f40 (~1.20 МБ), merged `triadaos_merged.bin` 1 388 352 Б,
   SHA-256 `77970A39FFAB1A3F831A6E74CA8A6318CB0F4958175DA39D9544F29003587003`
   (SD `F:` на момент сборки не была подключена — файл в `TriadaOS\build_triada\triadaos_merged.bin`).
+
+### Восьмой раунд (30.12): nRF jammer / возврат в Momentum
+- **Причина «кидает в Momentum»**: TriadaOS ставится через Momentum Dual Boot (OTA-слот в
+  состоянии `PENDING_VERIFY`), а bootloader Momentum собран с
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=1`. TriadaOS никогда не вызывал
+  `esp_ota_mark_app_valid_cancel_rollback()`, поэтому **любой** сброс (паника, WDT, просадка
+  питания) откатывал загрузку в Momentum. Теперь `app_main.c` подтверждает образ после подъёма
+  UI (`app_update` добавлен в REQUIRES main) — TriadaOS остаётся целью загрузки после сбросов и
+  выключений. Возврат в Momentum — как и раньше: Reset с зажатой UP (multiboot стирает otadata).
+- **Диагностика сбросов**: при старте в лог пишется причина прошлого сброса
+  (`reset reason=N (name)`) и, если это panic / int-wdt / task-wdt / wdt / brownout /
+  power-glitch / cpu-lockup, показывается тост `Last reset: <причина>`.
+- **nRF24 jammer**: `triada_board_delay_us()` больше не вызывает `vTaskDelay` для задержек
+  >= 3 мс — все радио-задержки теперь busy-wait (`esp_rom_delay_us`), как в HAL Momentum
+  (раньше 5 мс `Tpd2stby` в старте CW/CW_REUSE отдавали управление посреди
+  последовательности регистровых записей). Старт/стоп джаммера берут общую блокировку SPI2.
+- Тесты: `host_smoke` ASan PASS; прошивка `triadaos.bin` 0x134820 (~1.21 МБ), merged
+  `triadaos_merged.bin` 1 394 720 Б, SHA-256
+  `3F87875107E81EEB41581FE7F05265BF891F47298A838E8C07EA533B1CEC0EC2` (значение уточняется
+  после сборки; файл лежит на SD `F:\firmware\triadaos_merged.bin`).

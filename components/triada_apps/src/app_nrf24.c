@@ -1,4 +1,4 @@
-/* 2.4 GHz app (nRF24L01+): RPD spectrum (125 channels), jammer presets,
+﻿/* 2.4 GHz app (nRF24L01+): RPD spectrum (125 channels), jammer presets,
  * BLE advertising spam over nRF24 and a register diagnostic page. */
 
 #include "apps_internal.h"
@@ -323,7 +323,10 @@ static void nrf_jam_start(TriadaUi* ui) {
     cfg.dwell_us = k_jam_dwell[s_jam_dwell_idx % 5u];
     cfg.random_hop = s_jam_rand;
     cfg.burst_count = k_jam_burst[s_jam_burst_idx % 6u];
-    if(!triada_nrf_jam_start(&s_nrf, &cfg)) {
+    triada_board_spi_lock();
+    const bool jam_ok = triada_nrf_jam_start(&s_nrf, &cfg);
+    triada_board_spi_unlock();
+    if(!jam_ok) {
         triada_ui_toast(ui, "Jammer start failed");
         return;
     }
@@ -336,7 +339,9 @@ static void nrf_jam_start(TriadaUi* ui) {
 
 static void nrf_jam_stop(void) {
     if(!s_jam_active) return;
+    triada_board_spi_lock();
     triada_nrf_jam_stop(&s_nrf);
+    triada_board_spi_unlock();
     s_jam_active = false;
 }
 

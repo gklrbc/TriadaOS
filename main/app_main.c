@@ -1,10 +1,11 @@
-/* TriadaOS entry point: board bring-up, UI platform hooks and the main loop. */
+﻿/* TriadaOS entry point: board bring-up, UI platform hooks and the main loop. */
 
 #include <stdio.h>
 #include <string.h>
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -16,6 +17,44 @@
 #include "triada_ui.h"
 
 static const char* TAG = "TriadaOS";
+
+/* Human-readable esp_reset_reason() (why the chip restarted before this boot). */
+static const char* reset_reason_name(esp_reset_reason_t r) {
+    switch(r) {
+    case ESP_RST_POWERON:
+        return "power-on";
+    case ESP_RST_EXT:
+        return "external";
+    case ESP_RST_SW:
+        return "software";
+    case ESP_RST_PANIC:
+        return "panic";
+    case ESP_RST_INT_WDT:
+        return "int-wdt";
+    case ESP_RST_TASK_WDT:
+        return "task-wdt";
+    case ESP_RST_WDT:
+        return "wdt";
+    case ESP_RST_DEEPSLEEP:
+        return "deep-sleep";
+    case ESP_RST_BROWNOUT:
+        return "brownout";
+    case ESP_RST_SDIO:
+        return "sdio";
+    case ESP_RST_USB:
+        return "usb";
+    case ESP_RST_JTAG:
+        return "jtag";
+    case ESP_RST_EFUSE:
+        return "efuse";
+    case ESP_RST_PWR_GLITCH:
+        return "power-glitch";
+    case ESP_RST_CPU_LOCKUP:
+        return "cpu-lockup";
+    default:
+        return "unknown";
+    }
+}
 
 static TriadaSettings s_settings;
 
@@ -156,11 +195,27 @@ void app_main(void) {
         ESP_LOGE(TAG, "UI allocation failed");
         return;
     }
-    ESP_LOGI(TAG, "reset reason=%d, free heap=%u, psram=%u, main stack headroom=%u B",
-             (int)esp_reset_reason(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+    const esp_reset_reason_t rst = esp_reset_reason();
+    ESP_LOGI(TAG, "reset reason=%d (%s), free heap=%u, psram=%u, main stack headroom=%u B", (int)rst,
+             reset_reason_name(rst), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    /* Momentum's Dual Boot installs TriadaOS through esp_ota_set_boot_partition()
+     * and its bootloader has CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y: an image that
+     * never confirms itself is rolled back to Momentum on the next reset (even a
+     * watchdog/brownout reboot). Confirm once the UI is up so TriadaOS stays the
+     * boot target across resets and power cycles. */
+    const esp_err_t ota_ok = esp_ota_mark_app_valid_cancel_rollback();
+    ESP_LOGI(TAG, "OTA image confirm: %s",
+             (ota_ok == ESP_OK) ? "ok" : esp_err_to_name(ota_ok));
     triada_board_flush(triada_ui_framebuffer(ui));
+    if(rst == ESP_RST_PANIC || rst == ESP_RST_INT_WDT || rst == ESP_RST_TASK_WDT ||
+       rst == ESP_RST_WDT || rst == ESP_RST_BROWNOUT || rst == ESP_RST_PWR_GLITCH ||
+       rst == ESP_RST_CPU_LOCKUP) {
+        char rmsg[48];
+        snprintf(rmsg, sizeof(rmsg), "Last reset: %s", reset_reason_name(rst));
+        triada_ui_toast(ui, rmsg);
+    }
 
     bool low_bat_warn = false;
     uint32_t low_bat_ms = 0;

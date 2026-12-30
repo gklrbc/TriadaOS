@@ -1,4 +1,4 @@
-/* Shared SPI2 bus: SCK 12, MOSI 11, MISO 13.
+﻿/* Shared SPI2 bus: SCK 12, MOSI 11, MISO 13.
  * Devices: CC1101 (CSN 2, GDO0 21), nRF24L01+ (CSN 10, CE 3), microSD (CS 1, SDSPI).
  * The board owns the bus mutex; backend components get CS-framed transfers. */
 
@@ -165,13 +165,12 @@ bool triada_board_cc1101_spi_txrx(void* ctx, const uint8_t* tx, uint8_t* rx, siz
 void triada_board_delay_us(void* ctx, uint32_t us) {
     (void)ctx;
     if(us == 0) return;
-    if(us >= 3000u) {
-        uint32_t ms = us / 1000u;
-        vTaskDelay(pdMS_TO_TICKS(ms));
-        esp_rom_delay_us(us - ms * 1000u);
-    } else {
-        esp_rom_delay_us(us);
-    }
+    /* Radio timing delays must never yield: CC1101/nRF24 sequences run with the
+     * shared SPI bus lock held and expect the exact inter-register timing
+     * (Momentum's HAL uses esp_rom_delay_us for the same waits). Yielding inside
+     * a sequence (e.g. the 5 ms Tpd2stby of the nRF24 jammer bring-up) lets
+     * other work run between register writes and can reset the PA/radio. */
+    esp_rom_delay_us(us);
 }
 
 void triada_board_spi_lock(void) {
