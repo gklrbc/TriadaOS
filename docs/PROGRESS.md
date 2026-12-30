@@ -421,3 +421,35 @@
   без ассета). Прошивка: `triadaos.bin` 0x233500, merged `triadaos_merged.bin` 2 438 400 Б,
   SHA-256 `53FEB751348A5E1559240BCEBF9374278F5CB44235450BE10DFA8CA8CED4ADDF` (залито на SD
   `F:\firmware\triadaos_merged.bin`).
+
+### Двенадцатый раунд (30.12): WiFi — подключение из скана + SNTP, QWERTY-клавиатура, точка доступа с временем телефона
+- **Наконец починен баг с временем**: `wifi.txt` с UTF-8 BOM (Блокнот Windows) теперь
+  разбирается (BOM пропускается в `triada_wifi_parse_creds`), тест `test_creds_utf8_bom`.
+- **Scan networks**: SEL на выбранной сети подключается к ней и сразу запускает экран
+  SNTP-синка с этой сетью:
+  - открытые сети (OPEN/OWE) — без пароля, сразу коннект;
+  - защищённые — клавиатура пароля (если в `wifi.txt` уже есть этот SSID, поле предзаполнено
+    сохранённым паролем: hold SEL — принять, CLR — стереть и ввести новый);
+  - после успешного коннекта сеть сохраняется в `wifi.txt` (лог `Saved wifi.txt`), так что
+    пункт «Sync time (SNTP)» потом работает с ней без ввода;
+  - hold SEL — перескан; причины ошибок коннекта в логе: `Wrong password (r=...)`,
+    `Network not found`, `Connect failed`; пустой `wifi.txt` больше не блокирует экран синка
+    (подсказка «Use Scan networks to pick WiFi»).
+- **Клавиатура QWERTY** (`scr_keyboard.c`): раскладка `qwe` / `QWE` / `sym`:
+  `qwertyuiop` / `asdfghjkl@` / `zxcvbnm._-` / `1234567890`.
+- **Phone time hotspot** (WiFi → Phone time hotspot): устройство поднимает открытую точку
+  доступа **TriadaOS-AP** (192.168.4.1, канал 6, до 4 клиентов) и отдаёт мини-страницу с
+  JS: телефон подключается, captive-portal (DNS catch-all `triada_wifi_dns_reply` + HTTP на
+  80/53) сам открывает страницу, скрипт шлёт `GET /set?t=<Date.now()/1000>`; устройство
+  применяет время через `settimeofday` (часовой пояс UTC+3), показывает часы и статус
+  (`waiting for phone` → `phone opened page` → `time set from phone`), тост
+  `Time synced from phone`. Выход — hold UP: AP останавливается, радио возвращается в STA.
+  В `triada_wifi`: `triada_wifi_ap_start/stop/poll/status`, чистые `triada_wifi_http_query_time`
+  (секунды/миллисекунды, диапазон 2020..2100) и `triada_wifi_dns_reply` (A → 192.168.4.1,
+  AAAA/прочее → NOERROR без ответов).
+- Тесты: `triada_wifi` 225 checks (BOM, разбор `t=`, DNS A/AAAA/ошибки), `host_smoke` ASan PASS
+  (тур: Phone time hotspot, скан → открытая сеть без пароля → синк, защищённая сеть → ввод
+  пароля в QWERTY → синк, hold SEL перескан). Прошивка: `triadaos.bin` 0x238ad0, merged
+  `triadaos_merged.bin` 2 460 368 Б, SHA-256
+  `24DAB1E6307B3169D939F70DEDD375FDE3F934F866A9AA547C84B788FB772A3D` (залито на SD
+  `F:\firmware\triadaos_merged.bin`).

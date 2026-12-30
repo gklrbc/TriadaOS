@@ -278,10 +278,17 @@ static void tour_wifi(void) {
     advance(1100); /* connect + 800 ms link-settle step + NTP */
     k_ok(); /* SEL close when done -> WiFi menu */
     advance(260);
-    /* Edit credentials: keyboard -> type -> next keyboard -> type -> save */
+    /* Phone time hotspot (row 1): SoftAP + captive page, phone sends clock */
+    k_down();
+    k_ok(); /* Phone time hotspot screen: AP starts */
+    advance(800); /* stub polls: page served, then time set from phone */
+    k_ok();
+    k_back(); /* stops the AP */
+    advance(260);
+    /* Edit credentials: keyboard (QWERTY) -> type -> next keyboard -> save */
     k_down();
     k_down();
-    k_down(); /* Edit row (index 3) */
+    k_down(); /* Edit row (index 4) */
     k_ok();
     advance(300);
     k_ok();
@@ -295,14 +302,30 @@ static void tour_wifi(void) {
     k_ok();
     k_oklong(); /* password done -> saved */
     advance(300);
-    /* Scan networks (row 2) */
+    /* Scan networks (row 2): SEL connects to the picked AP + SNTP sync,
+     * hold SEL rescans. Stub list: home_net (WPA2), cafe-wifi (open). */
+    k_up();
     k_up();
     k_ok();
     advance(300);
-    k_down();
-    k_ok(); /* rescan */
+    k_oklong(); /* hold SEL: rescan */
     advance(300);
-    k_back();
+    k_down(); /* cafe-wifi (open) */
+    k_ok(); /* connect -> sync screen, no password prompt */
+    advance(1100); /* connect + settle + NTP */
+    k_ok(); /* close sync screen -> back to scan */
+    advance(260);
+    k_up(); /* home_net (WPA2) */
+    k_ok(); /* password keyboard (QWERTY) */
+    advance(300);
+    k_ok(); /* type a character */
+    k_right();
+    k_ok();
+    k_oklong(); /* done -> sync screen for the picked network */
+    advance(1100);
+    k_ok(); /* close sync -> scan */
+    advance(260);
+    k_back(); /* -> WiFi menu */
     advance(260);
     /* Deauth AP picker (row 3) */
     k_down();

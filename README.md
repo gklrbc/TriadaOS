@@ -49,9 +49,13 @@ press Reset while holding UP.
   screen with live activity graph); strategy (AUTO/CW/CW_REUSE/FLOOD/NOACK_SPAM), PA level,
   data rate, dwell, random hop, burst, live hops/s, **ESB raw sniffer** (packet list + hex dump),
   **MouseJack**: promiscuous ESB scan for Microsoft / Logitech dongles + HID text injection.
-- **WiFi**: credentials from `wifi.txt` on SD, time sync screen with live progress log
-  (numeric NTP servers + pool.ntp.org, plain-HTTP Date fallback when UDP/123 is filtered),
-  network scan, deauth.
+- **WiFi**: credentials from `wifi.txt` on SD (UTF-8 BOM tolerated), time sync screen with live
+  progress log (numeric NTP servers + pool.ntp.org, plain-HTTP Date fallback when UDP/123 is
+  filtered), **Scan networks** - SEL connects to the picked AP and syncs time from it (open
+  networks need no password, secured ones prompt on the QWERTY keyboard prefilled with the saved
+  password; the working network is saved back to `wifi.txt`), hold SEL rescans, **Phone time
+  hotspot** - open SoftAP `TriadaOS-AP` (192.168.4.1) with captive-portal page + DNS catch-all:
+  join from a phone, the page submits the phone's clock to the device, deauth.
 - **BLE**: device scan, BLE spam.
 - **IR**: learn/save/send (NEC, NECext, Samsung32, SIRC, RC5/RC5X, RC6, RAW), Flipper `.ir`
   library on SD (`/ext/infrared/`) - selecting a saved signal transmits it immediately (hold
@@ -89,7 +93,7 @@ press Reset while holding UP.
   pre-dims it so text stays readable). `tools/wallpaper/make_wall.py` converts any image, or builds a
   minimal grid design: `python make_wall.py --default --out wall.raw` / `python make_wall.py photo.jpg`.
 - **Boot splash**: animated logo spin-up + progress bar in the active theme.
-- **On-device keyboard**: WiFi → Edit credentials writes `wifi.txt` to the SD card without a PC.
+- **On-device keyboard**: WiFi → Edit credentials writes `wifi.txt` to the SD card without a PC; QWERTY layout (`qwe`/`QWE`/`sym`), also used for the scan-network password prompt.
 
 ## SD card layout
 

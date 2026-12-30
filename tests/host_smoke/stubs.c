@@ -445,6 +445,31 @@ bool triada_wifi_is_connected(void) { return true; }
 uint8_t triada_wifi_last_disconnect_reason(void) { return 0; }
 const char* triada_wifi_last_net_error(void) { return "timeout"; }
 bool triada_wifi_sntp_sync(uint32_t timeout_ms) { (void)timeout_ms; return true; }
+static bool s_stub_ap_on;
+static int s_stub_ap_polls;
+static char s_stub_ap_status[40] = "waiting for phone";
+bool triada_wifi_ap_start(const char* ssid) {
+    (void)ssid;
+    s_stub_ap_on = true;
+    s_stub_ap_polls = 0;
+    snprintf(s_stub_ap_status, sizeof(s_stub_ap_status), "waiting for phone");
+    return true;
+}
+void triada_wifi_ap_stop(void) { s_stub_ap_on = false; }
+bool triada_wifi_ap_poll(int64_t* out_epoch) {
+    if(!s_stub_ap_on) return false;
+    s_stub_ap_polls++;
+    if(s_stub_ap_polls == 3) {
+        snprintf(s_stub_ap_status, sizeof(s_stub_ap_status), "phone opened page");
+    }
+    if(s_stub_ap_polls >= 6) {
+        snprintf(s_stub_ap_status, sizeof(s_stub_ap_status), "time set from phone");
+        if(out_epoch) *out_epoch = 1798525348LL;
+        return s_stub_ap_polls == 6;
+    }
+    return false;
+}
+const char* triada_wifi_ap_status(void) { return s_stub_ap_status; }
 bool triada_wifi_ntp_query(const char* host, uint32_t timeout_ms, int64_t* out_epoch, uint32_t* out_us) {
     (void)host; (void)timeout_ms;
     s_call_ctr++;

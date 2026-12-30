@@ -301,6 +301,49 @@ int triada_wifi_deauth_ex(const uint8_t bssid[TRIADA_WIFI_MAC_LEN],
                           size_t count,
                           uint32_t burst_ms);
 
+/* ------------------------------------------------------------------ */
+/* Local setup hotspot (SoftAP + phone time sync)                      */
+/* ------------------------------------------------------------------ */
+
+/* Address of the local setup hotspot (AP netif default). */
+#define TRIADA_WIFI_AP_ADDR "192.168.4.1"
+
+/* Parse the phone timestamp out of an HTTP request target such as
+ * "/set?t=1798525348" (Unix seconds; values >= 1e12 are treated as
+ * milliseconds). Accepted range: 2020-01-01 .. 2100-01-01 UTC. */
+bool triada_wifi_http_query_time(const char* target, int64_t* out_epoch);
+
+/* Build a DNS reply for a query received on the setup hotspot: every A
+ * query resolves to ip4[4] (network order), other query types get NOERROR
+ * with no answers. Returns the reply length, or 0 when the packet is not a
+ * standard query or does not fit into out. */
+size_t triada_wifi_dns_reply(const uint8_t* query,
+                             size_t len,
+                             const uint8_t ip4[4],
+                             uint8_t* out,
+                             size_t cap);
+
+/* Start an open SoftAP `ssid` (address 192.168.4.1) serving a small page on
+ * port 80 (plus a DNS catch-all so phones pop the captive portal). The page
+ * submits the phone's clock to /set?t=<epoch>; the device applies it to the
+ * system clock. Returns true when the AP and both sockets are up. */
+bool triada_wifi_ap_start(const char* ssid);
+
+/* Stop the setup hotspot and services, returning the radio to STA mode. */
+void triada_wifi_ap_stop(void);
+
+/* True while the setup hotspot is running. */
+bool triada_wifi_ap_running(void);
+
+/* Non-blocking service pump for the setup hotspot: answers pending DNS
+ * queries and HTTP requests. Returns true when a phone time was applied to
+ * the system clock (written to *out_epoch when non-NULL). */
+bool triada_wifi_ap_poll(int64_t* out_epoch);
+
+/* Short last-activity text for the UI ("waiting for phone", "phone opened
+ * page", "time set from phone"). Never NULL. */
+const char* triada_wifi_ap_status(void);
+
 #ifdef __cplusplus
 }
 #endif

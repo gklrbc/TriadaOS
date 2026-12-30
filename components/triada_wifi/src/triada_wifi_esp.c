@@ -1166,3 +1166,305 @@ int triada_wifi_deauth_ex(const uint8_t bssid[TRIADA_WIFI_MAC_LEN],
     ESP_LOGI(TAG, "deauth: %lu frames sent (bssid ch %u)", (unsigned long)sent, (unsigned)channel);
     return (int)sent;
 }
+
+/* ------------------------------------------------------------------ */
+/* Local setup hotspot: open SoftAP + phone time page + DNS catch-all   */
+/* ------------------------------------------------------------------ */
+
+/* Served for every path except /set. Phones show this page automatically
+ * (captive portal) and the script immediately submits the phone's clock. */
+static const char k_ap_page[] =
+    "<!doctype html><html><head><meta charset=utf-8>"
+    "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+    "<title>TriadaOS time</title></head>"
+    "<body style=\"font-family:sans-serif;text-align:center;padding:20px\">"
+    "<h2>TriadaOS</h2><p id=s>Sending phone time...</p>"
+    "<p><button onclick=\"send()\" style=\"padding:10px 18px;font-size:16px\">"
+    "Sync time again</button></p>"
+    "<script>const s=document.getElementById('s');"
+    "function send(){const t=Math.floor(Date.now()/1000);"
+    "fetch('/set?t='+t).then(r=>r.text()).then(x=>{"
+    "s.textContent='Device time set to '+new Date(t*1000).toLocaleString()+' ('+x+')';"
+    "}).catch(e=>{s.textContent='Retry: '+e;});}send();</script></body></html>";
+
+static esp_netif_t* s_netif_ap;
+static bool s_ap_running;
+static int s_ap_http_fd = -1;
+static int s_ap_dns_fd = -1;
+static uint8_t s_ap_ip[4] = {192, 168, 4, 1};
+static char s_ap_status[48] = "waiting for phone";
+
+const char* triada_wifi_ap_status(void) {
+    return s_ap_status;
+}
+
+bool triada_wifi_ap_running(void) {
+    return s_ap_running;
+}
+
+static void ap_set_status(const char* s) {
+    snprintf(s_ap_status, sizeof(s_ap_status), "%s", s ? s : "");
+}
+
+static bool ap_send_all(int fd, const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    while (len > 0) {
+        int n = send(fd, p, len, 0);
+        if (n <= 0) {
+            return false;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+bool triada_wifi_ap_start(const char* ssid) {
+    if (!ssid || ssid[0] == '\0') {
+        return false;
+    }
+    const size_t ssid_len = strnlen(ssid, TRIADA_WIFI_SSID_MAX_LEN + 1);
+    if (ssid_len > TRIADA_WIFI_SSID_MAX_LEN) {
+        return false;
+    }
+    if (s_ap_running) {
+        return true;
+    }
+    if (!ensure_started()) {
+        return false;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return false;
+    }
+
+    bool ok = false;
+    disconnect_locked();
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    if (!s_netif_ap) {
+        s_netif_ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+        if (!s_netif_ap) {
+            s_netif_ap = esp_netif_create_default_wifi_ap();
+        }
+    }
+    if (!s_netif_ap) {
+        ESP_LOGE(TAG, "setup AP: cannot create AP netif");
+        goto done;
+    }
+
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    memcpy(cfg.ap.ssid, ssid, ssid_len);
+    cfg.ap.ssid_len = (uint8_t)ssid_len;
+    cfg.ap.channel = 6;
+    cfg.ap.authmode = WIFI_AUTH_OPEN;
+    cfg.ap.max_connection = 4;
+    cfg.ap.pmf_cfg.required = false;
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_config(WIFI_IF_AP, &cfg);
+    }
+    if (err == ESP_OK) {
+        err = esp_wifi_start();
+        if (err == ESP_ERR_WIFI_STATE) {
+            err = ESP_OK; /* already started */
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "setup AP start: %s", esp_err_to_name(err));
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        goto done;
+    }
+
+    /* DHCP hands out the AP address as DNS so phone captive-portal probes
+     * (which resolve arbitrary names) land on our page. */
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(s_netif_ap, &ip) == ESP_OK && ip.ip.addr != 0) {
+        uint32_t a = ip.ip.addr;
+        memcpy(s_ap_ip, &a, 4);
+    }
+    esp_netif_dns_info_t dns;
+    memset(&dns, 0, sizeof(dns));
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    memcpy(&dns.ip.u_addr.ip4.addr, s_ap_ip, 4);
+    esp_netif_dhcps_stop(s_netif_ap);
+    esp_netif_dhcps_option(
+        s_netif_ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &dns, sizeof(dns));
+    esp_netif_dhcps_start(s_netif_ap);
+
+    int dns_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int http_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bool sock_ok = (dns_fd >= 0 && http_fd >= 0);
+    if (sock_ok) {
+        int fl = fcntl(dns_fd, F_GETFL, 0);
+        fcntl(dns_fd, F_SETFL, fl | O_NONBLOCK);
+        fl = fcntl(http_fd, F_GETFL, 0);
+        fcntl(http_fd, F_SETFL, fl | O_NONBLOCK);
+        int one = 1;
+        setsockopt(http_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(53);
+        if (bind(dns_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+            sock_ok = false;
+        }
+        addr.sin_port = htons(80);
+        if (sock_ok && bind(http_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+            sock_ok = false;
+        }
+        if (sock_ok && listen(http_fd, 4) != 0) {
+            sock_ok = false;
+        }
+    }
+    if (!sock_ok) {
+        ESP_LOGE(TAG, "setup AP: socket setup failed");
+        if (dns_fd >= 0) close(dns_fd);
+        if (http_fd >= 0) close(http_fd);
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        goto done;
+    }
+    s_ap_dns_fd = dns_fd;
+    s_ap_http_fd = http_fd;
+    s_ap_running = true;
+    ap_set_status("waiting for phone");
+    ESP_LOGI(TAG, "setup AP '%s' up: http://%u.%u.%u.%u/", ssid, s_ap_ip[0], s_ap_ip[1], s_ap_ip[2],
+             s_ap_ip[3]);
+    ok = true;
+
+done:
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+void triada_wifi_ap_stop(void) {
+    if (s_ap_dns_fd >= 0) {
+        close(s_ap_dns_fd);
+        s_ap_dns_fd = -1;
+    }
+    if (s_ap_http_fd >= 0) {
+        close(s_ap_http_fd);
+        s_ap_http_fd = -1;
+    }
+    if (!s_ap_running) {
+        return;
+    }
+    if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(LOCK_TIMEOUT_MS)) == pdTRUE) {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        s_sta_connected = false;
+        s_got_ip = false;
+        xSemaphoreGive(s_lock);
+    }
+    s_ap_running = false;
+    ap_set_status("stopped");
+    ESP_LOGI(TAG, "setup AP stopped");
+}
+
+bool triada_wifi_ap_poll(int64_t* out_epoch) {
+    if (!s_ap_running) {
+        return false;
+    }
+    /* DNS catch-all: answer up to 8 pending queries. */
+    if (s_ap_dns_fd >= 0) {
+        for (int i = 0; i < 8; i++) {
+            uint8_t q[256];
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
+            int n = recvfrom(s_ap_dns_fd, q, sizeof(q), 0, (struct sockaddr*)&from, &fl);
+            if (n <= 0) {
+                break;
+            }
+            uint8_t resp[384];
+            size_t r = triada_wifi_dns_reply(q, (size_t)n, s_ap_ip, resp, sizeof(resp));
+            if (r > 0) {
+                sendto(s_ap_dns_fd, resp, r, 0, (struct sockaddr*)&from, fl);
+            }
+        }
+    }
+    bool applied = false;
+    /* HTTP: handle up to 2 connections per pump. */
+    if (s_ap_http_fd >= 0) {
+        for (int k = 0; k < 2; k++) {
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
+            int c = accept(s_ap_http_fd, (struct sockaddr*)&from, &fl);
+            if (c < 0) {
+                break;
+            }
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 400000;
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            char req[1024];
+            size_t got = 0;
+            while (got + 1 < sizeof(req)) {
+                int n = recv(c, req + got, sizeof(req) - 1 - got, 0);
+                if (n <= 0) {
+                    break;
+                }
+                got += (size_t)n;
+                req[got] = '\0';
+                if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) {
+                    break;
+                }
+            }
+            if (got > 0) {
+                req[got] = '\0';
+                char method[8] = {0};
+                char target[192] = {0};
+                if (sscanf(req, "%7s %191s", method, target) == 2) {
+                    if (strncmp(target, "/set", 4) == 0) {
+                        int64_t epoch = 0;
+                        char body[48];
+                        int bl;
+                        bool ok = triada_wifi_http_query_time(target, &epoch) &&
+                                  triada_wifi_set_epoch(epoch, 0);
+                        if (ok) {
+                            applied = true;
+                            if (out_epoch) {
+                                *out_epoch = epoch;
+                            }
+                            ap_set_status("time set from phone");
+                            ESP_LOGI(TAG, "phone time applied: %ld", (long)epoch);
+                            bl = snprintf(body, sizeof(body), "ok %ld", (long)epoch);
+                        } else {
+                            ap_set_status("time set failed");
+                            bl = snprintf(body, sizeof(body), "bad time");
+                        }
+                        if (bl < 0) {
+                            bl = 0;
+                        }
+                        char hdr[256];
+                        int hl = snprintf(hdr, sizeof(hdr),
+                                          "HTTP/1.1 %s\r\nContent-Type: text/plain\r\n"
+                                          "Cache-Control: no-store\r\nConnection: close\r\n"
+                                          "Content-Length: %d\r\n\r\n%s",
+                                          ok ? "200 OK" : "400 Bad Request", bl, body);
+                        if (hl > 0) {
+                            ap_send_all(c, hdr, (size_t)hl);
+                        }
+                    } else {
+                        /* Any other GET (page, favicon, captive-portal probe)
+                         * returns the page so the phone opens it automatically. */
+                        ap_set_status("phone opened page");
+                        char hdr[224];
+                        int hl = snprintf(hdr, sizeof(hdr),
+                                          "HTTP/1.1 200 OK\r\n"
+                                          "Content-Type: text/html; charset=utf-8\r\n"
+                                          "Cache-Control: no-store\r\nConnection: close\r\n"
+                                          "Content-Length: %u\r\n\r\n",
+                                          (unsigned)strlen(k_ap_page));
+                        if (hl > 0) {
+                            ap_send_all(c, hdr, (size_t)hl);
+                            ap_send_all(c, k_ap_page, strlen(k_ap_page));
+                        }
+                    }
+                }
+            }
+            close(c);
+        }
+    }
+    return applied;
+}

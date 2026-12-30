@@ -36,6 +36,38 @@ static bool wifi_creds_present(void) {
     return true;
 }
 
+/* Persist credentials that just worked (network picked in Scan networks). */
+static bool wifi_save_creds(const char* ssid, const char* pass) {
+    if(!triada_board_sd_present()) return false;
+    mkdir(TRIADA_APP_DIR, 0777);
+    FILE* f = fopen(TRIADA_WIFI_CREDS_PATH, "w");
+    if(!f) return false;
+    fprintf(f, "ssid=%s\npassword=%s\n", ssid, pass ? pass : "");
+    fclose(f);
+    return true;
+}
+
+/* Readable name for a WiFi disconnect reason (short enough for the log). */
+static const char* wifi_connect_why(uint8_t r) {
+    switch(r) {
+    case 2:   /* AUTH_EXPIRE */
+    case 14:  /* MIC_FAILURE */
+    case 15:  /* 4WAY_HANDSHAKE_TIMEOUT */
+    case 16:  /* GROUP_KEY_UPDATE_TIMEOUT */
+    case 17:  /* IE_IN_4WAY_DIFFERS */
+    case 23:  /* 802_1X_AUTH_FAILED */
+    case 202: /* AUTH_FAIL */
+    case 203: /* ASSOC_FAIL */
+    case 204: /* HANDSHAKE_TIMEOUT */
+    case 205: /* CONNECTION_FAIL */
+        return "Wrong password";
+    case 201: /* NO_AP_FOUND */
+        return "Network not found";
+    default:
+        return "Connect failed";
+    }
+}
+
 static const char* wifi_auth_str(uint8_t auth) {
     switch(auth) {
     case TRIADA_WIFI_AUTH_OPEN:
@@ -71,6 +103,7 @@ static uint16_t rssi_color(const TriadaTheme* th, int8_t rssi) {
 
 enum {
     WIFI_ITEM_SNTP = 0,
+    WIFI_ITEM_PHONE_AP,
     WIFI_ITEM_SCAN,
     WIFI_ITEM_DEAUTH,
     WIFI_ITEM_EDIT,
@@ -124,6 +157,7 @@ static void wifi_edit_start(TriadaUi* ui) {
 static TriadaScreen* wifi_scan_screen(void);
 static TriadaScreen* wifi_deauth_screen(void);
 static TriadaScreen* wifi_sync_screen(void);
+static TriadaScreen* wifi_phone_screen(void);
 
 
 static bool wifi_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
@@ -139,11 +173,10 @@ static bool wifi_menu_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tria
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
         switch((int)s_menu_list.sel) {
         case WIFI_ITEM_SNTP:
-            if(!wifi_creds_present()) {
-                triada_ui_toast(ui, "No wifi.txt on SD");
-                return true;
-            }
             ui_push(ui, wifi_sync_screen(), +1);
+            return true;
+        case WIFI_ITEM_PHONE_AP:
+            ui_push(ui, wifi_phone_screen(), +1);
             return true;
         case WIFI_ITEM_SCAN:
             ui_push(ui, wifi_scan_screen(), +1);
@@ -179,6 +212,11 @@ static void wifi_menu_row(
     case WIFI_ITEM_SNTP:
         snprintf(label, label_cap, "Sync time (SNTP)");
         value[0] = '\0';
+        break;
+    case WIFI_ITEM_PHONE_AP:
+        snprintf(label, label_cap, "Phone time hotspot");
+        snprintf(value, value_cap, "WiFi AP");
+        *value_color = ui->th->accent_hi;
         break;
     case WIFI_ITEM_SCAN:
         snprintf(label, label_cap, "Scan networks");
@@ -253,12 +291,18 @@ static const char* const k_sync_ntp_hosts[WIFI_SYNC_NTP_COUNT] = {
     "162.159.200.1", "216.239.35.0", "129.6.15.28", "pool.ntp.org"};
 static const char* const k_sync_http_hosts[WIFI_SYNC_HTTP_COUNT] = {"1.1.1.1", "1.0.0.1"};
 
+/* Network picked in Scan networks: consumed by the next wifi_sync_enter(). */
+static bool s_sync_override;
+static char s_sync_override_ssid[33];
+static char s_sync_override_pass[65];
+
 static struct {
     char ssid[33];
     char pass[65];
     int step;
     bool ok;
     bool done;
+    bool from_scan;
     int log_count;
     char log[WIFI_SYNC_LOG_MAX][WIFI_SYNC_LOG_LEN];
     char status[40];
@@ -299,21 +343,34 @@ static void sync_finish(TriadaUi* ui) {
 static void wifi_sync_enter(TriadaScreen* scr, TriadaUi* ui) {
     (void)scr;
     memset(&s_sync, 0, sizeof(s_sync));
-    char ssid[33], pass[65];
-    if(!wifi_load_creds(ssid, sizeof(ssid), pass, sizeof(pass))) {
+    bool have = false;
+    if(s_sync_override) {
+        snprintf(s_sync.ssid, sizeof(s_sync.ssid), "%s", s_sync_override_ssid);
+        snprintf(s_sync.pass, sizeof(s_sync.pass), "%s", s_sync_override_pass);
+        s_sync.from_scan = true;
+        s_sync_override = false; /* one-shot: consumed by this sync run */
+        have = true;
+    } else {
+        char ssid[33], pass[65];
+        if(wifi_load_creds(ssid, sizeof(ssid), pass, sizeof(pass))) {
+            snprintf(s_sync.ssid, sizeof(s_sync.ssid), "%s", ssid);
+            snprintf(s_sync.pass, sizeof(s_sync.pass), "%s", pass);
+            have = true;
+        }
+    }
+    if(!have) {
         s_sync.done = true;
         s_sync.step = SYNC_STEP_DONE;
         s_sync.ok = false;
         snprintf(s_sync.status, sizeof(s_sync.status), "No wifi.txt on SD");
-        sync_log("Save WiFi credentials first");
+        sync_log("Use Scan networks to pick WiFi");
         ui->dirty = true;
         return;
     }
-    snprintf(s_sync.ssid, sizeof(s_sync.ssid), "%s", ssid);
-    snprintf(s_sync.pass, sizeof(s_sync.pass), "%s", pass);
     s_sync.step = SYNC_STEP_CONNECT;
     snprintf(s_sync.status, sizeof(s_sync.status), "Connecting...");
     sync_log("SSID %.28s", s_sync.ssid);
+    if(s_sync.pass[0] == '\0') sync_log("(open network, no password)");
     ui->dirty = true;
 }
 
@@ -335,14 +392,17 @@ static bool wifi_sync_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
     if(s_sync.step == SYNC_STEP_CONNECT) {
         if(!triada_wifi_connect(s_sync.ssid, s_sync.pass, 15000)) {
             uint8_t r = triada_wifi_last_disconnect_reason();
-            const char* why = (r == 15) ? "Wrong password" : (r == 201) ? "Network not found" : "Connect failed";
+            const char* why = wifi_connect_why(r);
             sync_log("%s (r=%u)", why, (unsigned)r);
-            snprintf(s_sync.status, sizeof(s_sync.status), "Connect failed");
+            snprintf(s_sync.status, sizeof(s_sync.status), "%s", why);
             s_sync.ok = false;
             s_sync.done = true;
             s_sync.step = SYNC_STEP_DONE;
             ui->dirty = true;
             return true;
+        }
+        if(s_sync.from_scan && wifi_save_creds(s_sync.ssid, s_sync.pass)) {
+            sync_log("Saved wifi.txt");
         }
         char link[96];
         if(triada_wifi_describe_link(link, sizeof(link))) {
@@ -505,6 +565,49 @@ static triada_wifi_ap_ext_t s_scan_aps[WIFI_MAX_APS];
 static int s_scan_count;
 static TriadaList s_scan_list;
 static char s_scan_note[48];
+static char s_conn_ssid[33];
+static char s_conn_pass[65];
+
+/* Enter the time-sync screen for the network chosen in the scan list. */
+static void wifi_connect_and_sync(TriadaUi* ui) {
+    snprintf(s_sync_override_ssid, sizeof(s_sync_override_ssid), "%s", s_conn_ssid);
+    snprintf(s_sync_override_pass, sizeof(s_sync_override_pass), "%s", s_conn_pass);
+    s_sync_override = true;
+    ui_push(ui, wifi_sync_screen(), +1);
+}
+
+static void wifi_scan_pass_done(TriadaUi* ui, const char* text, void* ctx) {
+    (void)ctx;
+    snprintf(s_conn_pass, sizeof(s_conn_pass), "%s", text);
+    wifi_connect_and_sync(ui);
+}
+
+static void wifi_scan_connect(TriadaUi* ui) {
+    if(s_scan_count <= 0 || s_scan_list.sel < 0 || s_scan_list.sel >= s_scan_count) return;
+    const triada_wifi_ap_t* ap = &s_scan_aps[s_scan_list.sel].ap;
+    if(ap->ssid[0] == '\0') {
+        triada_ui_toast(ui, "Hidden network - use Edit credentials");
+        return;
+    }
+    snprintf(s_conn_ssid, sizeof(s_conn_ssid), "%s", ap->ssid);
+    s_conn_pass[0] = '\0';
+
+    /* Open (and Enhanced Open / OWE) networks: connect without any prompt. */
+    if(ap->authmode == TRIADA_WIFI_AUTH_OPEN || ap->authmode == TRIADA_WIFI_AUTH_OWE) {
+        wifi_connect_and_sync(ui);
+        return;
+    }
+
+    /* Secured: password keyboard, prefilled when wifi.txt already has this
+     * SSID (hold SEL accepts the saved password; CLR + type sets a new one). */
+    char saved_ssid[33], saved_pass[65];
+    const char* initial = "";
+    if(wifi_load_creds(saved_ssid, sizeof(saved_ssid), saved_pass, sizeof(saved_pass)) &&
+       strcmp(saved_ssid, ap->ssid) == 0) {
+        initial = saved_pass;
+    }
+    ui_text_input(ui, "WiFi password", initial, true, 64, wifi_scan_pass_done, NULL);
+}
 
 static void wifi_scan_reload(TriadaUi* ui) {
     int n = triada_wifi_scan_ex(s_scan_aps, WIFI_MAX_APS);
@@ -536,6 +639,11 @@ static bool wifi_scan_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tria
         return true;
     }
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        if(s_scan_count == 0) wifi_scan_reload(ui);
+        else wifi_scan_connect(ui);
+        return true;
+    }
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
         wifi_scan_reload(ui);
         return true;
     }
@@ -587,11 +695,115 @@ static const TriadaScreenOps k_wifi_scan_ops = {
 static TriadaScreen k_wifi_scan = {
     .ops = &k_wifi_scan_ops,
     .title = "WiFi scan",
-    .hints = "UP/DW scroll   SEL rescan   hold UP back",
+    .hints = "SEL connect  hold SEL rescan  hold UP back",
 };
 
 static TriadaScreen* wifi_scan_screen(void) {
     return &k_wifi_scan;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Phone time hotspot: open SoftAP + captive page; phone submits its clock   */
+/* ------------------------------------------------------------------------- */
+
+static bool s_phone_ap_ok;
+static char s_phone_status[48];
+static char s_phone_clock[12];
+
+static void wifi_phone_clock_str(TriadaUi* ui, char* out, size_t cap) {
+    TriadaDateTime dt;
+    memset(&dt, 0, sizeof(dt));
+    if(ui->p.get_datetime && ui->p.get_datetime(ui->p.ctx, &dt) && dt.valid) {
+        snprintf(out, cap, "%02d:%02d:%02d", dt.hour, dt.min, dt.sec);
+    } else {
+        snprintf(out, cap, "--:--:--");
+    }
+}
+
+static void wifi_phone_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    s_phone_ap_ok = triada_wifi_ap_start("TriadaOS-AP");
+    snprintf(s_phone_status, sizeof(s_phone_status), "%s",
+             s_phone_ap_ok ? triada_wifi_ap_status() : "AP start failed");
+    wifi_phone_clock_str(ui, s_phone_clock, sizeof(s_phone_clock));
+    ui->dirty = true;
+}
+
+static void wifi_phone_exit(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    (void)ui;
+    triada_wifi_ap_stop();
+    s_phone_ap_ok = false;
+}
+
+static bool wifi_phone_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    (void)now_ms;
+    if(!s_phone_ap_ok) return false;
+    bool need = false;
+    int64_t epoch = 0;
+    if(triada_wifi_ap_poll(&epoch)) {
+        triada_ui_time_changed(ui);
+        triada_ui_toast(ui, "Time synced from phone");
+        need = true;
+    }
+    const char* st = triada_wifi_ap_status();
+    if(st && strcmp(st, s_phone_status) != 0) {
+        snprintf(s_phone_status, sizeof(s_phone_status), "%s", st);
+        need = true;
+    }
+    char clk[12];
+    wifi_phone_clock_str(ui, clk, sizeof(clk));
+    if(strcmp(clk, s_phone_clock) != 0) {
+        snprintf(s_phone_clock, sizeof(s_phone_clock), "%s", clk);
+        need = true;
+    }
+    return need;
+}
+
+static void wifi_phone_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    const int x = 10, y = r.y + 6, w = TRIADA_SCREEN_W - 20, h = r.h - 12;
+    gfx_fill_round_rect(c, x, y, w, h, th->radius, th->surface);
+    gfx_round_frame(c, x, y, w, h, th->radius, th->border);
+    if(!s_phone_ap_ok) {
+        const char* msg = "Hotspot start failed";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, y + h / 2 - 8,
+                 msg, th->font_text, th->red);
+        return;
+    }
+    gfx_text(c, x + 12, y + 8, "Phone time", th->font_title, th->accent_hi);
+    gfx_text(c, x + w - 12 - gfx_text_width(s_phone_clock, th->font_title), y + 8, s_phone_clock,
+             th->font_title, th->text);
+    gfx_hline(c, x + 12, y + 30, w - 24, th->border);
+    gfx_text(c, x + 12, y + 36, "1. Join WiFi: TriadaOS-AP (open)", th->font_text, th->text);
+    gfx_text(c, x + 12, y + 50, "2. Open http://192.168.4.1", th->font_text, th->text);
+    gfx_text(c, x + 12, y + 64, "   or tap the sign-in popup", th->font_text, th->dim);
+    uint16_t scol = th->dim;
+    if(strstr(s_phone_status, "time set from") != NULL) scol = th->green;
+    else if(strstr(s_phone_status, "failed") != NULL) scol = th->red;
+    else if(strstr(s_phone_status, "opened") != NULL) scol = th->yellow;
+    gfx_text_clip(c, x + 12, y + 82, w - 24, s_phone_status, th->font_text, scol);
+}
+
+static const TriadaScreenOps k_wifi_phone_ops = {
+    .name = "wifi-phone",
+    .enter = wifi_phone_enter,
+    .exit = wifi_phone_exit,
+    .draw = wifi_phone_draw,
+    .tick = wifi_phone_tick,
+};
+
+static TriadaScreen k_wifi_phone = {
+    .ops = &k_wifi_phone_ops,
+    .title = "Phone time hotspot",
+    .hints = "hold UP back",
+};
+
+static TriadaScreen* wifi_phone_screen(void) {
+    return &k_wifi_phone;
 }
 
 /* ------------------------------------------------------------------------- */

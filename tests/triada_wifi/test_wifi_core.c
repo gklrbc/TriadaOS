@@ -131,6 +131,16 @@ static void test_creds_hash_in_value(void) {
     CHECK(strcmp(pass, "ab#cd") == 0); /* '#' inside a value is kept */
 }
 
+static void test_creds_utf8_bom(void) {
+    /* Windows Notepad "UTF-8 with BOM" writes a BOM before the first key. */
+    static const char text[] = "\xEF\xBB\xBFssid=BomNet\r\npassword=bompass\r\n";
+    char ssid[33];
+    char pass[65];
+    CHECK(triada_wifi_parse_creds(text, ssid, sizeof(ssid), pass, sizeof(pass)));
+    CHECK(strcmp(ssid, "BomNet") == 0);
+    CHECK(strcmp(pass, "bompass") == 0);
+}
+
 static void test_creds_invalid(void) {
     char ssid[33];
     char pass[65];
@@ -500,6 +510,67 @@ static void test_http_date(void) {
     CHECK(!triada_wifi_http_date_parse("Tue, 29 Dec 2026 06:22:28 XXX", &epoch));
 }
 
+static void test_phone_time_query(void) {
+    int64_t e = 0;
+    CHECK(triada_wifi_http_query_time("/set?t=1798525348", &e));
+    CHECK(e == 1798525348LL);
+    CHECK(triada_wifi_http_query_time("/set?x=1&t=1798525348&y=2", &e) && e == 1798525348LL);
+    CHECK(triada_wifi_http_query_time("/set?t=1798525348000", &e) && e == 1798525348LL); /* ms */
+    CHECK(triada_wifi_http_query_time("/set?t=1577836800", &e) && e == 1577836800LL);
+    CHECK(!triada_wifi_http_query_time("/set?t=123", &e)); /* before 2020 */
+    CHECK(!triada_wifi_http_query_time("/set?t=abc", &e));
+    CHECK(!triada_wifi_http_query_time("/set?t=", &e));
+    CHECK(!triada_wifi_http_query_time("/set", &e));
+    CHECK(!triada_wifi_http_query_time(NULL, &e));
+    CHECK(!triada_wifi_http_query_time("/set?t=1798525348", NULL));
+    CHECK(!triada_wifi_http_query_time("/set?t=99999999999999999999", &e));
+    CHECK(!triada_wifi_http_query_time("/set?t=1798525348x", &e));
+}
+
+static void test_dns_catchall(void) {
+    static const uint8_t q[] = {
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        /* connectivitycheck.gstatic.com */
+        17,  'c', 'o', 'n', 'n', 'e', 'c', 't', 'i', 'v', 'i', 't', 'y', 'c', 'h', 'e', 'c', 'k',
+        7,   'g', 's', 't', 'a', 't', 'i', 'c',
+        3,   'c', 'o', 'm',
+        0,   0x00, 0x01, 0x00, 0x01};
+    uint8_t out[128];
+    const uint8_t ip[4] = {192, 168, 4, 1};
+    size_t n = triada_wifi_dns_reply(q, sizeof(q), ip, out, sizeof(out));
+    CHECK(n == sizeof(q) + 16);
+    if (n == sizeof(q) + 16) {
+        CHECK(out[0] == 0x12 && out[1] == 0x34); /* ID copied */
+        CHECK(out[2] == 0x81 && out[3] == 0x80); /* response, NOERROR */
+        CHECK(out[4] == 0 && out[5] == 1);       /* QDCOUNT */
+        CHECK(out[6] == 0 && out[7] == 1);       /* ANCOUNT 1 */
+        CHECK(out[n - 16] == 0xC0 && out[n - 15] == 0x0C);
+        CHECK(out[n - 14] == 0 && out[n - 13] == 1); /* TYPE A */
+        CHECK(out[n - 12] == 0 && out[n - 11] == 1); /* CLASS IN */
+        CHECK(out[n - 10] == 0 && out[n - 9] == 0 && out[n - 8] == 0 && out[n - 7] == 60);
+        CHECK(out[n - 6] == 0 && out[n - 5] == 4);
+        CHECK(out[n - 4] == 192 && out[n - 3] == 168 && out[n - 2] == 4 && out[n - 1] == 1);
+    }
+    /* AAAA query: NOERROR, no answers, same question echoed. */
+    uint8_t q6[sizeof(q)];
+    memcpy(q6, q, sizeof(q));
+    q6[sizeof(q) - 3] = 28; /* QTYPE AAAA */
+    n = triada_wifi_dns_reply(q6, sizeof(q6), ip, out, sizeof(out));
+    CHECK(n == sizeof(q6));
+    CHECK(out[7] == 0); /* ANCOUNT 0 */
+    CHECK(out[3] == 0x80);
+    /* compression pointer inside QNAME / truncated / response are rejected. */
+    static const uint8_t ptrq[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x0C, 0, 1, 0, 1};
+    CHECK(triada_wifi_dns_reply(ptrq, sizeof(ptrq), ip, out, sizeof(out)) == 0);
+    static const uint8_t shortq[] = {0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
+    CHECK(triada_wifi_dns_reply(shortq, sizeof(shortq), ip, out, sizeof(out)) == 0);
+    static const uint8_t respq[] = {0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1};
+    CHECK(triada_wifi_dns_reply(respq, sizeof(respq), ip, out, sizeof(out)) == 0);
+    CHECK(triada_wifi_dns_reply(NULL, 12, ip, out, sizeof(out)) == 0);
+    CHECK(triada_wifi_dns_reply(q, sizeof(q), ip, out, 8) == 0);
+    CHECK(triada_wifi_dns_reply(q, sizeof(q), ip, out, sizeof(q) + 4) == 0); /* no room */
+}
+
 int main(void) {
     test_creds_normal();
     test_creds_quotes();
@@ -509,6 +580,7 @@ int main(void) {
     test_creds_utf8();
     test_creds_truncation();
     test_creds_hash_in_value();
+    test_creds_utf8_bom();
     test_creds_invalid();
     test_creds_case_and_last_wins();
     test_deauth_frame_client();
@@ -525,6 +597,8 @@ int main(void) {
     test_ntp_request();
     test_ntp_reply();
     test_http_date();
+    test_phone_time_query();
+    test_dns_catchall();
 
     printf("triada_wifi core tests: %d checks passed, %d failed\n", g_checks, g_failed);
     return (g_failed == 0) ? 0 : 1;

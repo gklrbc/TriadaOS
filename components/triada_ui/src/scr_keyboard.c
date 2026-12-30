@@ -1,6 +1,6 @@
-/* On-screen keyboard / text prompt: 10-column character grid (abc / ABC /
- * symbols) plus a control row (mode, DEL, SPACE, CLR, OK). Used for editing
- * wifi.txt on the device. */
+/* On-screen keyboard / text prompt: 10-column QWERTY character grid (qwe /
+ * QWE / symbols) plus a control row (mode, DEL, SPACE, CLR, OK). Used for
+ * editing wifi.txt and entering WiFi passwords on the device. */
 
 #include "triada_ui_internal.h"
 
@@ -14,11 +14,11 @@
 #define KB_ROWS_TOTAL (KB_ROWS + 1)
 
 static const char* const k_keys[3][KB_ROWS] = {
-    {"abcdefghij", "klmnopqrst", "uvwxyz0123", "456789._-@"},
-    {"ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123", "456789._-@"},
+    {"qwertyuiop", "asdfghjkl@", "zxcvbnm._-", "1234567890"},
+    {"QWERTYUIOP", "ASDFGHJKL@", "ZXCVBNM._-", "1234567890"},
     {"!\"#$%&'()*", "+,-./:;<=>", "?@[\\]^_`{|", "0123456789"},
 };
-static const char* const k_mode_names[3] = {"abc", "ABC", "sym"};
+static const char* const k_mode_names[3] = {"qwe", "QWE", "sym"};
 static const char* const k_ctrl_labels[KB_CTRL_COLS] = {"mode", "DEL", "SPACE", "CLR", "OK"};
 
 typedef struct {

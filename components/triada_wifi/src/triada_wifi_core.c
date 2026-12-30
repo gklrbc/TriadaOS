@@ -141,6 +141,12 @@ bool triada_wifi_parse_creds(const char* text, char* ssid, size_t ssid_cap, char
 
     bool found_ssid = false;
     const char* p = text;
+    /* Tolerate a UTF-8 BOM (Windows Notepad writes one by default); without
+     * this the first key reads "\xEF\xBB\xBFssid" and never matches. */
+    if ((unsigned char)p[0] == 0xEFu && (unsigned char)p[1] == 0xBBu &&
+        (unsigned char)p[2] == 0xBFu) {
+        p += 3;
+    }
     while (*p != '\0') {
         const char* eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
@@ -430,4 +436,124 @@ bool triada_wifi_http_date_parse(const char* value, int64_t* out_epoch) {
     const int64_t days = civil_days(year, (unsigned)month, day);
     *out_epoch = days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss;
     return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Local setup hotspot helpers (phone time page + DNS catch-all)       */
+/* ------------------------------------------------------------------ */
+
+bool triada_wifi_http_query_time(const char* target, int64_t* out_epoch) {
+    if (!target || !out_epoch) {
+        return false;
+    }
+    const char* q = strchr(target, '?');
+    if (!q) {
+        return false;
+    }
+    q++;
+    while (*q != '\0') {
+        const char* amp = strchr(q, '&');
+        const size_t plen = amp ? (size_t)(amp - q) : strlen(q);
+        if (plen > 2 && strncmp(q, "t=", 2) == 0) {
+            if (plen - 2 > 18) {
+                return false;
+            }
+            int64_t v = 0;
+            for (size_t i = 2; i < plen; ++i) {
+                const char ch = q[i];
+                if (ch < '0' || ch > '9') {
+                    return false;
+                }
+                v = v * 10 + (ch - '0');
+                if (v > 4102444800000LL) {
+                    return false; /* beyond year 2100 even in milliseconds */
+                }
+            }
+            if (v >= 1000000000000LL) {
+                v /= 1000; /* phone sent milliseconds */
+            }
+            if (v < 1577836800LL || v > 4102444800LL) {
+                return false; /* outside 2020..2100 */
+            }
+            *out_epoch = v;
+            return true;
+        }
+        if (!amp) {
+            break;
+        }
+        q = amp + 1;
+    }
+    return false;
+}
+
+size_t triada_wifi_dns_reply(const uint8_t* query,
+                             size_t len,
+                             const uint8_t ip4[4],
+                             uint8_t* out,
+                             size_t cap) {
+    if (!query || !ip4 || !out || len < 12 || cap < 12) {
+        return 0;
+    }
+    const uint16_t flags = (uint16_t)(((uint16_t)query[2] << 8) | query[3]);
+    if ((flags & 0x8000u) != 0u) {
+        return 0; /* already a response */
+    }
+    if ((flags & 0x7800u) != 0u) {
+        return 0; /* opcode other than standard QUERY */
+    }
+    size_t pos = 12;
+    while (pos < len) {
+        const uint8_t l = query[pos];
+        if (l == 0) {
+            pos++;
+            break;
+        }
+        if ((l & 0xC0u) != 0u) {
+            return 0; /* compression pointer inside QNAME */
+        }
+        if (pos + 1u + (size_t)l > len) {
+            return 0;
+        }
+        pos += 1u + (size_t)l;
+    }
+    if (pos + 4u > len) {
+        return 0; /* missing QTYPE / QCLASS */
+    }
+    const uint16_t qtype = (uint16_t)(((uint16_t)query[pos] << 8) | query[pos + 1u]);
+    const size_t qend = pos + 4u;
+    const size_t qlen = qend - 12u;
+    const bool want_a = (qtype == 1u);
+    const size_t need = 12u + qlen + (want_a ? 16u : 0u);
+    if (need > cap) {
+        return 0;
+    }
+    memcpy(out, query, 12u);
+    out[2] = 0x81u; /* QR=1, RD copied */
+    out[3] = 0x80u; /* RA=1, RCODE=NOERROR */
+    out[4] = 0x00u;
+    out[5] = 0x01u; /* QDCOUNT: exactly the one question copied below */
+    out[6] = 0x00u;
+    out[7] = want_a ? 0x01u : 0x00u; /* ANCOUNT */
+    out[8] = 0x00u;
+    out[9] = 0x00u; /* NSCOUNT */
+    out[10] = 0x00u;
+    out[11] = 0x00u; /* ARCOUNT */
+    memcpy(out + 12u, query + 12u, qlen);
+    if (want_a) {
+        uint8_t* a = out + 12u + qlen;
+        a[0] = 0xC0u;
+        a[1] = 0x0Cu; /* name pointer to offset 12 */
+        a[2] = 0x00u;
+        a[3] = 0x01u; /* TYPE A */
+        a[4] = 0x00u;
+        a[5] = 0x01u; /* CLASS IN */
+        a[6] = 0x00u;
+        a[7] = 0x00u;
+        a[8] = 0x00u;
+        a[9] = 60u; /* TTL 60 s */
+        a[10] = 0x00u;
+        a[11] = 0x04u; /* RDLENGTH 4 */
+        memcpy(a + 12u, ip4, 4u);
+    }
+    return need;
 }
