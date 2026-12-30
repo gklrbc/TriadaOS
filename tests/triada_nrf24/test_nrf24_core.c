@@ -1,4 +1,4 @@
-/* test_nrf24_core.c - host tests for components/triada_nrf24 (pure C11).
+﻿/* test_nrf24_core.c - host tests for components/triada_nrf24 (pure C11).
  *
  * Build (MSVC): see run_tests.bat
  *   cl /nologo /std:c11 /W4 /D_CRT_SECURE_NO_WARNINGS /Fe:test_nrf24.exe
@@ -1267,6 +1267,89 @@ static void test_full_preset_channels(void) {
     triada_nrf_jam_stop(&dev);
 }
 
+/* Targeted jamming: explicit channel list (scanned AP band / activity top-N). */
+static void test_jam_custom_channels(void) {
+    triada_nrf24_t dev;
+    nrf_fake_t f;
+    triada_nrf_jam_cfg_t cfg;
+    static const uint8_t target[3] = {20u, 26u, 80u};
+
+    dev_setup(&dev, &f, false);
+    triada_nrf_jam_defaults(&cfg, TRIADA_NRF_JAM_BT_CLASSIC);
+    cfg.strategy = TRIADA_NRF_STRAT_CW;
+    CHECK(triada_nrf_jam_start_list(&dev, &cfg, target, 3u));
+    CHECK(dev.jamming);
+    CHECK(dev.channel_count == 3u);
+    CHECK(dev.channels == target);
+    CHECK(triada_nrf_jam_current_channel(&dev) == 20u);
+    CHECK(f.regs[0x05u] == 20u);
+    CHECK(triada_nrf_jam_strategy(&dev) == TRIADA_NRF_STRAT_CW);
+
+    /* hops stay inside the supplied list */
+    int outside = 0;
+    for (int i = 0; i < 30; i++) {
+        const int before = f.log_n;
+        triada_nrf_jam_step(&dev, 1u); /* at least one hop per call */
+        for (int k = before; k < f.log_n; k++) {
+            const lent_t* e = &f.log[k];
+            if (e->kind == LG_SPI && e->len >= 2u && e->bytes[0] == 0x25u) { /* W RF_CH */
+                const uint8_t ch = e->bytes[1];
+                if (ch != 20u && ch != 26u && ch != 80u) outside++;
+            }
+        }
+    }
+    CHECK(outside == 0);
+    CHECK(triada_nrf_jam_hops(&dev) >= 30u);
+    CHECK(triada_nrf_jam_current_channel(&dev) == 20u ||
+          triada_nrf_jam_current_channel(&dev) == 26u ||
+          triada_nrf_jam_current_channel(&dev) == 80u);
+    triada_nrf_jam_stop(&dev);
+    CHECK(!dev.jamming);
+
+    /* config clamping works on the list path too */
+    dev_setup(&dev, &f, false);
+    triada_nrf_jam_defaults(&cfg, TRIADA_NRF_JAM_BT_CLASSIC);
+    cfg.strategy = TRIADA_NRF_STRAT_CW_REUSE;
+    cfg.pa_level = 9u;
+    cfg.burst_count = 200u;
+    CHECK(triada_nrf_jam_start_list(&dev, &cfg, target, 3u));
+    CHECK(dev.cfg.pa_level == 3u);
+    CHECK(dev.cfg.burst_count == 32u);
+    CHECK(triada_nrf_jam_strategy(&dev) == TRIADA_NRF_STRAT_CW_REUSE);
+    CHECK(dev.current_channel == 20u);
+    triada_nrf_jam_stop(&dev);
+
+    /* count is capped at 128 channels */
+    static uint8_t many[200];
+    for (int i = 0; i < 200; i++) many[i] = (uint8_t)(i % 126);
+    dev_setup(&dev, &f, false);
+    triada_nrf_jam_defaults(&cfg, TRIADA_NRF_JAM_BT_CLASSIC);
+    cfg.strategy = TRIADA_NRF_STRAT_CW;
+    CHECK(triada_nrf_jam_start_list(&dev, &cfg, many, 200u));
+    CHECK(dev.channel_count == 128u);
+    triada_nrf_jam_stop(&dev);
+
+    /* single channel list */
+    dev_setup(&dev, &f, false);
+    triada_nrf_jam_defaults(&cfg, TRIADA_NRF_JAM_WIFI);
+    cfg.strategy = TRIADA_NRF_STRAT_CW;
+    CHECK(triada_nrf_jam_start_list(&dev, &cfg, &many[37], 1u));
+    CHECK(dev.channel_count == 1u && dev.current_channel == 37u);
+    triada_nrf_jam_step(&dev, 0u);
+    CHECK(triada_nrf_jam_current_channel(&dev) == 37u);
+    triada_nrf_jam_stop(&dev);
+
+    /* invalid input */
+    dev_setup(&dev, &f, false);
+    triada_nrf_jam_defaults(&cfg, TRIADA_NRF_JAM_BT_CLASSIC);
+    CHECK(!triada_nrf_jam_start_list(NULL, &cfg, target, 3u));
+    CHECK(!triada_nrf_jam_start_list(&dev, NULL, target, 3u));
+    CHECK(!triada_nrf_jam_start_list(&dev, &cfg, NULL, 3u));
+    CHECK(!triada_nrf_jam_start_list(&dev, &cfg, target, 0u));
+    CHECK(!dev.jamming);
+    CHECK(f.transfers == 0);
+}
+
 int main(void) {
     RUN_TEST(test_init_and_probe);
     RUN_TEST(test_presets_and_names);
@@ -1285,6 +1368,7 @@ int main(void) {
     RUN_TEST(test_stop_and_power_down);
     RUN_TEST(test_diag);
     RUN_TEST(test_full_preset_channels);
+    RUN_TEST(test_jam_custom_channels);
 
     (void)printf("\nnrf24 core tests: %d passed, %d failed\n", g_pass, g_fail);
     (void)printf("RESULT: %s\n", (g_fail == 0) ? "PASS" : "FAIL");

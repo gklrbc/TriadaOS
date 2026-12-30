@@ -340,3 +340,28 @@
   `triadaos_merged.bin` 1 394 720 Б, SHA-256
   `3F87875107E81EEB41581FE7F05265BF891F47298A838E8C07EA533B1CEC0EC2` (значение уточняется
   после сборки; файл лежит на SD `F:\firmware\triadaos_merged.bin`).
+
+### Девятый раунд (30.12): точечный джаммер nRF24 (выбор цели)
+- Порт механики источников каналов из Momentum (`nrf24_channel_source.c`, `scene_jam_activity_scan.c`,
+  `scene_jam_wifi_scan.c`, `nrf24_wifi_scan.c`):
+  - **Source** в меню джаммера: `Protocol` / `WiFi` / `Activity`.
+  - **Protocol**: прежние пресеты (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4,
+    Fixed CH) — BLE Adv глушит только 3 рекламных канала (nRF 2/26/80 = 2402/2426/2480 МГц).
+  - **WiFi**: SEL по строке «WiFi AP» запускает скан ESP-IDF (`triada_wifi_scan`), найденные точки
+    листаются LEFT/RIGHT; джаммер глушит 20-МГц полосу выбранной точки (центр ±10 МГц → каналы
+    nRF24, напр. ch6 2437 МГц → 2427..2447 → nRF 27..47).
+  - **Activity**: экран «Activity scan» — 10-секундный RPD-свип каналов 0..79 (по свипу каждые
+    ~15 мс, живой график активности по каналам + прогресс-бар, SEL — завершить досрочно,
+    hold UP — отмена). По окончании жадный выбор Top-8 каналов с активностью → «Smart Nch»
+    (глушатся только они); если активности нет — «Wide 0-79»; LEFT/RIGHT переключает Smart/Wide,
+    SEL — повторный скан. Это и есть «точечно по каналам устройства»: занятые каналы BT/BLE/Wi-Fi
+    устройства определяются сканом, джаммер бьёт только по ним.
+  - Старт джаммера на явном списке каналов: `triada_nrf_jam_start_list()` в ядре nRF24
+    (клэмп конфига, тот же `nr_jam_begin` для всех стратегий; в `app_nrf24.c` каналы собираются
+    под источник; при старте показывается «Jamming N ch»; без скана — подсказка «run scan first»).
+- Тесты: `triada_nrf24` 589 (+32 на `triada_nrf_jam_start_list`: список, хопы только внутри списка,
+  кэп 128, один канал, клэмп конфига, NULL/0) + mousejack 689; `host_smoke` ASan PASS (тур/фаззинг
+  с новыми экранами). Прошивка: `triadaos.bin` 0x135260 (~1.21 МБ), merged
+  `triadaos_merged.bin` 1 397 344 Б, SHA-256
+  `EED0801DB764053A2FD0A3E8B5C0E46C4B14717D8DA0C08622655441B2B5752A` (залито на SD
+  `F:\firmware\triadaos_merged.bin`).

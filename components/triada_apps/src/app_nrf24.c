@@ -8,6 +8,7 @@
 
 #include "triada_board.h"
 #include "triada_nrf24.h"
+#include "triada_wifi.h"
 
 #define NRF_CHANNELS 125
 #define JAM_STRAT_COUNT (TRIADA_NRF_STRAT_NOACK_SPAM + 1)
@@ -279,11 +280,21 @@ static TriadaScreen* nrf_spectrum_screen(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Jammer                                                                    */
+/* Jammer (Momentum nRF24 mechanics):                                        */
+/*   Source: Protocol preset / WiFi AP (ESP scan, 20 MHz band) /             */
+/*           Activity (RPD sweep top-8 channels, or wide 0..79)              */
 /* ------------------------------------------------------------------------- */
 
+enum { JAM_SRC_PROTOCOL = 0, JAM_SRC_WIFI, JAM_SRC_ACTIVITY, JAM_SRC_COUNT };
+
+#define JAM_ACT_CH_COUNT 80 /* channels 0..79 (2400..2479 MHz) */
+#define JAM_ACT_TARGETS 8
+#define JAM_ACT_SCAN_MS 10000u
+#define JAM_WIFI_MAX_APS 16
+
 enum {
-    JAM_ITEM_PRESET = 0,
+    JAM_ITEM_SOURCE = 0,
+    JAM_ITEM_TARGET,
     JAM_ITEM_STRAT,
     JAM_ITEM_CH,
     JAM_ITEM_PA,
@@ -297,6 +308,7 @@ enum {
 };
 
 static TriadaList s_jam_list;
+static uint8_t s_jam_source = JAM_SRC_PROTOCOL;
 static triada_nrf_jam_preset_t s_jam_preset = TRIADA_NRF_JAM_BT_CLASSIC;
 static triada_nrf_jam_strategy_t s_jam_strat = TRIADA_NRF_STRAT_AUTO;
 static uint8_t s_jam_fixed_ch = 40;
@@ -313,7 +325,288 @@ static uint32_t s_jam_last_ui_ms;
 static uint32_t s_jam_last_hops;
 static uint32_t s_jam_hops_per_s;
 
+/* WiFi scan cache (source = WiFi). */
+static triada_wifi_ap_t s_jam_aps[JAM_WIFI_MAX_APS];
+static int s_jam_ap_count;
+static int s_jam_ap_sel;
+static bool s_jam_wifi_scanned;
+
+/* RPD activity scan cache (source = Activity). */
+static bool s_jam_act_scanned;
+static bool s_jam_act_wide;
+static uint8_t s_jam_act_count;
+static uint8_t s_jam_act_ch[JAM_ACT_TARGETS];
+static uint16_t s_jam_act_hits[JAM_ACT_TARGETS];
+
+/* Channel list handed to the driver while jamming; must stay valid. */
+static uint8_t s_jam_channels[128];
+static size_t s_jam_channels_count;
+
+static TriadaScreen* nrf_actscan_screen(void);
+
+/* Activity scan live state. */
+static uint8_t s_act_raw[JAM_ACT_CH_COUNT];
+static uint16_t s_act_hits_acc[JAM_ACT_CH_COUNT];
+static uint32_t s_act_start_ms;
+static uint32_t s_act_sweeps;
+static uint32_t s_act_last_ms;
+static uint8_t s_act_progress;
+
+/* WiFi channel center (MHz) -> 20 MHz band -> nRF24 channel range. */
+static void jam_wifi_band_channels(uint8_t wifi_ch, uint8_t* out, size_t* count) {
+    int center;
+    if(wifi_ch == 14) center = 2484;
+    else {
+        int c = (int)wifi_ch;
+        if(c < 1) c = 1;
+        if(c > 13) c = 13;
+        center = 2412 + (c - 1) * 5;
+    }
+    int lo = center - 10;
+    int hi = center + 10;
+    if(lo < 2400) lo = 2400;
+    if(hi > 2524) hi = 2524;
+    size_t n = 0;
+    for(int ch = lo - 2400; ch <= hi - 2400 && n < 128u; ch++) out[n++] = (uint8_t)ch;
+    *count = n;
+}
+
+/* Build the active channel set for the current source. Returns 0 when the
+ * source still needs a scan or has no target. */
+static size_t jam_build_channels(uint8_t* out, size_t cap) {
+    if(s_jam_source == JAM_SRC_WIFI) {
+        if(!s_jam_wifi_scanned || s_jam_ap_count <= 0) return 0;
+        int idx = s_jam_ap_sel;
+        if(idx < 0 || idx >= s_jam_ap_count) idx = 0;
+        size_t n = 0;
+        jam_wifi_band_channels(s_jam_aps[idx].channel, out, &n);
+        return (n > cap) ? cap : n;
+    }
+    if(s_jam_source == JAM_SRC_ACTIVITY) {
+        if(!s_jam_act_scanned) return 0;
+        size_t n = 0;
+        if(s_jam_act_wide || s_jam_act_count == 0) {
+            /* Wide sweep over the scanned band. */
+            for(uint8_t ch = 0; ch < JAM_ACT_CH_COUNT && n < cap; ch++) out[n++] = ch;
+        } else {
+            /* Only the channels that showed activity during the scan. */
+            n = s_jam_act_count;
+            if(n > cap) n = cap;
+            for(size_t i = 0; i < n; i++) out[i] = s_jam_act_ch[i];
+        }
+        return n;
+    }
+    /* Protocol preset source. */
+    if(s_jam_preset == TRIADA_NRF_JAM_FIXED_CH) {
+        if(cap < 1u) return 0;
+        out[0] = (s_jam_fixed_ch > 84u) ? 84u : s_jam_fixed_ch;
+        return 1u;
+    }
+    if(s_jam_preset == TRIADA_NRF_JAM_FULL) {
+        size_t n = 0;
+        for(uint8_t ch = 0; ch <= 84u && n < cap; ch++) out[n++] = ch;
+        return n;
+    }
+    size_t n = 0;
+    const uint8_t* list = triada_nrf_jam_preset_channels(s_jam_preset, &n);
+    if(!list) return 0;
+    size_t k = (n > cap) ? cap : n;
+    for(size_t i = 0; i < k; i++) out[i] = list[i];
+    return k;
+}
+
+static void nrf_jam_scan_wifi(TriadaUi* ui) {
+    if(!s_nrf_ready) return;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "Scanning WiFi...");
+    triada_ui_toast(ui, msg);
+    s_jam_ap_count = 0;
+    s_jam_ap_sel = 0;
+    s_jam_wifi_scanned = false;
+    int n = triada_wifi_scan(s_jam_aps, JAM_WIFI_MAX_APS);
+    if(n < 0) {
+        triada_ui_toast(ui, "WiFi scan failed");
+        return;
+    }
+    s_jam_ap_count = (n > JAM_WIFI_MAX_APS) ? JAM_WIFI_MAX_APS : n;
+    s_jam_wifi_scanned = true;
+    if(s_jam_ap_count == 0) {
+        triada_ui_toast(ui, "No WiFi APs found");
+    } else {
+        snprintf(msg, sizeof(msg), "Found %d AP%s", s_jam_ap_count, (s_jam_ap_count == 1) ? "" : "s");
+        triada_ui_toast(ui, msg);
+    }
+    ui->dirty = true;
+}
+
+/* Greedy top-N channels by RPD hit count; zero-hit channels excluded. */
+static uint8_t jam_pick_activity_targets(const uint16_t* hits, uint8_t* out_ch, uint16_t* out_hits) {
+    bool used[JAM_ACT_CH_COUNT];
+    memset(used, 0, sizeof(used));
+    uint8_t n = 0;
+    for(int k = 0; k < JAM_ACT_TARGETS; k++) {
+        int best = -1;
+        uint16_t best_h = 0;
+        for(int ch = 0; ch < JAM_ACT_CH_COUNT; ch++) {
+            if(used[ch]) continue;
+            if(hits[ch] > best_h) {
+                best_h = hits[ch];
+                best = ch;
+            }
+        }
+        if(best < 0 || best_h == 0) break;
+        used[best] = true;
+        out_ch[n] = (uint8_t)best;
+        out_hits[n] = best_h;
+        n++;
+    }
+    return n;
+}
+
+static void nrf_actscan_finalize(TriadaUi* ui) {
+    s_jam_act_count = jam_pick_activity_targets(s_act_hits_acc, s_jam_act_ch, s_jam_act_hits);
+    s_jam_act_wide = (s_jam_act_count == 0);
+    s_jam_act_scanned = true;
+    char msg[40];
+    if(s_jam_act_count == 0) {
+        snprintf(msg, sizeof(msg), "No activity: Wide 0-79");
+    } else {
+        snprintf(msg, sizeof(msg), "Targets: %u ch", (unsigned)s_jam_act_count);
+    }
+    triada_ui_toast(ui, msg);
+    ui->dirty = true;
+}
+
+/* ---- Activity scan screen: live RPD sweep, 10 s ---- */
+
+static void nrf_actscan_enter(TriadaScreen* scr, TriadaUi* ui) {
+    (void)scr;
+    nrf_ensure();
+    memset(s_act_raw, 0, sizeof(s_act_raw));
+    memset(s_act_hits_acc, 0, sizeof(s_act_hits_acc));
+    s_act_start_ms = ui_millis(ui);
+    s_act_sweeps = 0;
+    s_act_last_ms = 0;
+    s_act_progress = 0;
+    ui->dirty = true;
+}
+
+static bool nrf_actscan_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
+    (void)scr;
+    if(!s_nrf_ready) return false;
+    if(s_act_last_ms != 0 && (now_ms - s_act_last_ms) < 15u) return false;
+    s_act_last_ms = now_ms;
+
+    triada_board_spi_lock();
+    bool ok = triada_nrf24_spectrum_scan(&s_nrf, 0, s_act_raw, JAM_ACT_CH_COUNT, 140);
+    triada_board_spi_unlock();
+    if(ok) {
+        s_act_sweeps++;
+        for(int i = 0; i < JAM_ACT_CH_COUNT; i++) {
+            if(s_act_raw[i]) {
+                if(s_act_hits_acc[i] < 0xFFFFu) s_act_hits_acc[i]++;
+            }
+        }
+    }
+    uint32_t el = now_ms - s_act_start_ms;
+    s_act_progress = (el >= JAM_ACT_SCAN_MS) ? 100u : (uint8_t)((el * 100u) / JAM_ACT_SCAN_MS);
+    if(el >= JAM_ACT_SCAN_MS) {
+        nrf_actscan_finalize(ui);
+        ui_pop(ui); /* back to the jammer with the new Top-N targets */
+    }
+    return true;
+}
+
+static bool nrf_actscan_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, TriadaKeyEvent ev) {
+    (void)scr;
+    if(key == TRIADA_KEY_BACK) return false; /* cancel: keep previous cache */
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
+        nrf_actscan_finalize(ui);
+        ui_pop(ui);
+        return true;
+    }
+    return true;
+}
+
+static void nrf_actscan_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
+    (void)scr;
+    const TriadaTheme* th = ui->th;
+    TriadaRect r = ui_content_rect(ui);
+    if(!s_nrf_ready) {
+        const char* msg = "nRF24 not detected";
+        gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(msg, th->font_text)) / 2, r.y + r.h / 2 - 8,
+                 msg, th->font_text, th->red);
+        return;
+    }
+    const int x0 = 8, span = 304;
+    const int graph_y = r.y + 20;
+    const int max_h = 54;
+    const int bottom = graph_y + max_h;
+
+    char head[40];
+    snprintf(head, sizeof(head), "RPD activity scan  %u%%  sweeps %lu", (unsigned)s_act_progress,
+             (unsigned long)s_act_sweeps);
+    gfx_text(c, x0, r.y + 2, head, th->font_text, th->accent_hi);
+
+    uint16_t maxhit = 1;
+    for(int i = 0; i < JAM_ACT_CH_COUNT; i++) {
+        if(s_act_hits_acc[i] > maxhit) maxhit = s_act_hits_acc[i];
+    }
+    gfx_hline(c, x0 - 2, bottom + 1, span + 4, th->border);
+    for(int i = 0; i < JAM_ACT_CH_COUNT; i++) {
+        int x = x0 + i * span / JAM_ACT_CH_COUNT;
+        int h = s_act_hits_acc[i] ? (3 + (int)((uint32_t)s_act_hits_acc[i] * (uint32_t)(max_h - 3) / maxhit)) : 0;
+        if(h == 0) continue;
+        uint16_t col = (s_act_hits_acc[i] * 2u >= maxhit) ? th->accent_hi : th->accent;
+        gfx_fill_rect(c, x, bottom - h, 2, h, col);
+    }
+    /* BLE advertising channels 2 / 26 / 80 ticks under the baseline */
+    static const uint8_t ble_ch[3] = {2, 26, 80};
+    for(int i = 0; i < 3; i++) {
+        int x = x0 + ble_ch[i] * span / JAM_ACT_CH_COUNT;
+        gfx_fill_rect(c, x, bottom + 3, 2, 3, th->yellow);
+    }
+    /* progress bar */
+    const int py = bottom + 12;
+    gfx_fill_round_rect(c, x0, py, span, 8, 3, th->border);
+    int pw = span * (int)s_act_progress / 100;
+    if(pw > 2) gfx_fill_round_rect(c, x0, py, pw, 8, 3, th->accent);
+    const char* l1 = "2400";
+    const char* l2 = "2479 MHz";
+    const char* l3 = "SEL done   hold UP cancel";
+    gfx_text(c, x0, py + 12, l1, th->font_text, th->dim);
+    gfx_text(c, TRIADA_SCREEN_W - 8 - gfx_text_width(l2, th->font_text), py + 12, l2, th->font_text, th->dim);
+    gfx_text(c, (TRIADA_SCREEN_W - gfx_text_width(l3, th->font_text)) / 2, py + 12, l3, th->font_text, th->muted);
+}
+
+static const TriadaScreenOps k_nrf_actscan_ops = {
+    .name = "nrf24-actscan",
+    .enter = nrf_actscan_enter,
+    .input = nrf_actscan_input,
+    .draw = nrf_actscan_draw,
+    .tick = nrf_actscan_tick,
+};
+
+static TriadaScreen k_nrf_actscan = {
+    .ops = &k_nrf_actscan_ops,
+    .title = "Activity scan",
+    .hints = "scanning 0..79 for active channels",
+};
+
+static TriadaScreen* nrf_actscan_screen(void) {
+    return &k_nrf_actscan;
+}
+
+/* ---- jammer start / stop ---- */
+
 static void nrf_jam_start(TriadaUi* ui) {
+    s_jam_channels_count = jam_build_channels(s_jam_channels, sizeof(s_jam_channels));
+    if(s_jam_channels_count == 0) {
+        if(s_jam_source == JAM_SRC_WIFI) triada_ui_toast(ui, "WiFi: run scan first");
+        else if(s_jam_source == JAM_SRC_ACTIVITY) triada_ui_toast(ui, "Activity: run scan first");
+        else triada_ui_toast(ui, "No channels to jam");
+        return;
+    }
     triada_nrf_jam_cfg_t cfg;
     triada_nrf_jam_defaults(&cfg, s_jam_preset);
     cfg.strategy = s_jam_strat;
@@ -324,7 +617,7 @@ static void nrf_jam_start(TriadaUi* ui) {
     cfg.random_hop = s_jam_rand;
     cfg.burst_count = k_jam_burst[s_jam_burst_idx % 6u];
     triada_board_spi_lock();
-    const bool jam_ok = triada_nrf_jam_start(&s_nrf, &cfg);
+    const bool jam_ok = triada_nrf_jam_start_list(&s_nrf, &cfg, s_jam_channels, s_jam_channels_count);
     triada_board_spi_unlock();
     if(!jam_ok) {
         triada_ui_toast(ui, "Jammer start failed");
@@ -335,6 +628,9 @@ static void nrf_jam_start(TriadaUi* ui) {
     s_jam_last_ui_ms = s_jam_start_ms;
     s_jam_last_hops = 0;
     s_jam_hops_per_s = 0;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "Jamming %u ch", (unsigned)s_jam_channels_count);
+    triada_ui_toast(ui, msg);
 }
 
 static void nrf_jam_stop(void) {
@@ -361,10 +657,23 @@ static void nrf_jammer_exit(TriadaScreen* scr, TriadaUi* ui) {
 
 static void nrf_jam_cycle(int delta) {
     int sel = s_jam_list.sel;
-    if(sel == JAM_ITEM_PRESET) {
-        int p = ((int)s_jam_preset + delta) % (int)TRIADA_NRF_JAM_PRESET_COUNT;
-        if(p < 0) p += (int)TRIADA_NRF_JAM_PRESET_COUNT;
-        s_jam_preset = (triada_nrf_jam_preset_t)p;
+    if(sel == JAM_ITEM_SOURCE) {
+        int s = ((int)s_jam_source + delta) % JAM_SRC_COUNT;
+        if(s < 0) s += JAM_SRC_COUNT;
+        s_jam_source = (uint8_t)s;
+    } else if(sel == JAM_ITEM_TARGET) {
+        if(s_jam_source == JAM_SRC_PROTOCOL) {
+            int p = ((int)s_jam_preset + delta) % (int)TRIADA_NRF_JAM_PRESET_COUNT;
+            if(p < 0) p += (int)TRIADA_NRF_JAM_PRESET_COUNT;
+            s_jam_preset = (triada_nrf_jam_preset_t)p;
+        } else if(s_jam_source == JAM_SRC_WIFI) {
+            if(s_jam_wifi_scanned && s_jam_ap_count > 0) {
+                s_jam_ap_sel = (s_jam_ap_sel + s_jam_ap_count + delta) % s_jam_ap_count;
+            }
+        } else {
+            /* Activity: Smart <-> Wide (only when Top-N targets exist). */
+            if(s_jam_act_scanned && s_jam_act_count > 0) s_jam_act_wide = !s_jam_act_wide;
+        }
     } else if(sel == JAM_ITEM_STRAT) {
         int st = ((int)s_jam_strat + delta) % JAM_STRAT_COUNT;
         if(st < 0) st += JAM_STRAT_COUNT;
@@ -435,6 +744,10 @@ static bool nrf_jammer_input(TriadaScreen* scr, TriadaUi* ui, TriadaKey key, Tri
             return true;
         } else if(s_jam_active) {
             triada_ui_toast(ui, "Stop jammer first");
+        } else if(sel == JAM_ITEM_TARGET && s_jam_source == JAM_SRC_WIFI) {
+            nrf_jam_scan_wifi(ui);
+        } else if(sel == JAM_ITEM_TARGET && s_jam_source == JAM_SRC_ACTIVITY) {
+            ui_push(ui, nrf_actscan_screen(), +1);
         } else {
             nrf_jam_cycle(+1);
             ui->dirty = true;
@@ -475,9 +788,41 @@ static void nrf_jammer_row(
     TriadaUi* ui = (TriadaUi*)ctx;
     (void)selected;
     switch(index) {
-    case JAM_ITEM_PRESET:
-        snprintf(label, label_cap, "Preset");
-        snprintf(value, value_cap, "%s", triada_nrf_jam_preset_name(s_jam_preset));
+    case JAM_ITEM_SOURCE: {
+        static const char* const k_src[JAM_SRC_COUNT] = {"Protocol", "WiFi", "Activity"};
+        snprintf(label, label_cap, "Source");
+        snprintf(value, value_cap, "%s", k_src[s_jam_source % JAM_SRC_COUNT]);
+        break;
+    }
+    case JAM_ITEM_TARGET:
+        if(s_jam_source == JAM_SRC_PROTOCOL) {
+            snprintf(label, label_cap, "Preset");
+            snprintf(value, value_cap, "%s", triada_nrf_jam_preset_name(s_jam_preset));
+        } else if(s_jam_source == JAM_SRC_WIFI) {
+            snprintf(label, label_cap, "WiFi AP");
+            if(!s_jam_wifi_scanned) {
+                snprintf(value, value_cap, "Scan (SEL)");
+                *value_color = ui->th->accent_hi;
+            } else if(s_jam_ap_count <= 0) {
+                snprintf(value, value_cap, "No APs (SEL=scan)");
+                *value_color = ui->th->yellow;
+            } else {
+                int idx = s_jam_ap_sel;
+                if(idx < 0 || idx >= s_jam_ap_count) idx = 0;
+                const char* ssid = s_jam_aps[idx].ssid[0] ? s_jam_aps[idx].ssid : "<hidden>";
+                snprintf(value, value_cap, "%.14s ch%u", ssid, (unsigned)s_jam_aps[idx].channel);
+            }
+        } else {
+            snprintf(label, label_cap, "Activity");
+            if(!s_jam_act_scanned) {
+                snprintf(value, value_cap, "Scan (SEL)");
+                *value_color = ui->th->accent_hi;
+            } else if(s_jam_act_wide || s_jam_act_count == 0) {
+                snprintf(value, value_cap, "Wide 0-79");
+            } else {
+                snprintf(value, value_cap, "Smart %uch", (unsigned)s_jam_act_count);
+            }
+        }
         break;
     case JAM_ITEM_STRAT:
         snprintf(label, label_cap, "Strategy");

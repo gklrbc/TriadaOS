@@ -552,6 +552,9 @@ const char* triada_nrf_jam_strategy_name(triada_nrf_jam_strategy_t strategy) {
     return names[strategy];
 }
 bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) { (void)dev; (void)cfg; return true; }
+bool triada_nrf_jam_start_list(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg, const uint8_t* channels, size_t count) {
+    (void)dev; (void)cfg; (void)channels; (void)count; return true;
+}
 void triada_nrf_jam_step(triada_nrf24_t* dev, uint32_t budget_us) { (void)dev; (void)budget_us; s_call_ctr++; }
 void triada_nrf_jam_stop(triada_nrf24_t* dev) { (void)dev; }
 uint32_t triada_nrf_jam_hops(const triada_nrf24_t* dev) { (void)dev; return 12345u + s_call_ctr * 97u; }

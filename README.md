@@ -42,9 +42,12 @@ press Reset while holding UP.
     (`.sub` browser/replay + analyze), **Analyzer**, **Frequency Analyzer**, **RF Spectrogram**
     (full Momentum port: 128 bins, 7 bands, per-bin SCAL calibration, heat palette),
     **RF Spectrum** (calibrated RSSI bars), **Chip status**; 290-930 MHz.
-- **2.4 GHz (nRF24)**: 125-channel RPD spectrum, BLE advertising spam, jammer
-  (BT Classic, BLE Data, BLE Adv, Mouse 2.4G, Full 2.4, WiFi 2.4, Fixed CH; PA level,
-  data rate, dwell, random hop, burst, live hops/s), **ESB raw sniffer** (packet list + hex dump),
+- **2.4 GHz (nRF24)**: 125-channel RPD spectrum, BLE advertising spam, **targeted jammer**
+  with Momentum channel sources: **Protocol** presets (BT Classic, BLE Data, BLE Adv, Mouse 2.4G,
+  Full 2.4, WiFi 2.4, Fixed CH), **WiFi** (scan APs, pick one, jam its 20 MHz band), **Activity**
+  (10 s RPD sweep over channels 0..79, top-8 active channels -> "Smart Nch" or Wide; scan
+  screen with live activity graph); strategy (AUTO/CW/CW_REUSE/FLOOD/NOACK_SPAM), PA level,
+  data rate, dwell, random hop, burst, live hops/s, **ESB raw sniffer** (packet list + hex dump),
   **MouseJack**: promiscuous ESB scan for Microsoft / Logitech dongles + HID text injection.
 - **WiFi**: credentials from `wifi.txt` on SD, time sync screen with live progress log
   (numeric NTP servers + pool.ntp.org, plain-HTTP Date fallback when UDP/123 is filtered),

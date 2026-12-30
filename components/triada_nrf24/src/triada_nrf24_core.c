@@ -697,11 +697,8 @@ static void nr_jam_cw_hop(triada_nrf24_t* dev, uint8_t ch) {
     }
 }
 
-bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) {
-    if (dev == NULL || dev->spi_txrx == NULL || cfg == NULL) {
-        return false;
-    }
-
+/* Clamp the config and resolve the AUTO strategy into dev->cfg/dev->strategy. */
+static void nr_jam_cfg_apply(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) {
     triada_nrf_jam_cfg_t c = *cfg;
     if ((unsigned)c.preset >= (unsigned)TRIADA_NRF_JAM_PRESET_COUNT) {
         c.preset = TRIADA_NRF_JAM_BT_CLASSIC;
@@ -723,41 +720,22 @@ bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) 
     if (c.fixed_ch > NR_CH_JAM_MAX) {
         c.fixed_ch = (uint8_t)NR_CH_JAM_MAX;
     }
-
     dev->cfg = c;
     dev->strategy = (c.strategy == TRIADA_NRF_STRAT_AUTO) ? nr_auto_strategy(c.preset)
                                                           : c.strategy;
     dev->spamming = false;
+}
 
-    /* Build the active channel set. */
-    switch (c.preset) {
-    case TRIADA_NRF_JAM_FIXED_CH:
-        dev->channel_buf[0] = c.fixed_ch;
-        dev->channel_count = 1u;
-        dev->channels = dev->channel_buf;
-        break;
-    case TRIADA_NRF_JAM_FULL:
-        for (size_t i = 0u; i < (size_t)NR_CH_JAM_MAX + 1u; i++) {
-            dev->channel_buf[i] = (uint8_t)i;
-        }
-        dev->channel_count = (size_t)NR_CH_JAM_MAX + 1u;
-        dev->channels = dev->channel_buf;
-        break;
-    default:
-        dev->channels = triada_nrf_jam_preset_channels(c.preset, &dev->channel_count);
-        break;
-    }
-    if (dev->channels == NULL || dev->channel_count == 0u) {
-        return false;
-    }
-
+/* Bring the radio up on the given channel list with the strategy sequence. */
+static bool nr_jam_begin(triada_nrf24_t* dev, const uint8_t* channels, size_t count) {
+    dev->channels = channels;
+    dev->channel_count = count;
     dev->ch_index = 0u;
     dev->hops = 0u;
     dev->sweeps = 0u;
-    dev->current_channel = dev->channels[0];
+    dev->current_channel = channels[0];
     nr_rng_seed(dev);
 
-    /* Bring the radio up with the strategy-specific sequence. */
     bool ok = false;
     switch (dev->strategy) {
     case TRIADA_NRF_STRAT_CW:
@@ -781,6 +759,50 @@ bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) 
     }
     dev->jamming = true;
     return true;
+}
+
+bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg) {
+    if (dev == NULL || dev->spi_txrx == NULL || cfg == NULL) {
+        return false;
+    }
+    nr_jam_cfg_apply(dev, cfg);
+
+    /* Build the active channel set from the preset. */
+    const uint8_t* channels = NULL;
+    size_t count = 0u;
+    switch (dev->cfg.preset) {
+    case TRIADA_NRF_JAM_FIXED_CH:
+        dev->channel_buf[0] = dev->cfg.fixed_ch;
+        channels = dev->channel_buf;
+        count = 1u;
+        break;
+    case TRIADA_NRF_JAM_FULL:
+        for (size_t i = 0u; i < (size_t)NR_CH_JAM_MAX + 1u; i++) {
+            dev->channel_buf[i] = (uint8_t)i;
+        }
+        channels = dev->channel_buf;
+        count = (size_t)NR_CH_JAM_MAX + 1u;
+        break;
+    default:
+        channels = triada_nrf_jam_preset_channels(dev->cfg.preset, &count);
+        break;
+    }
+    if (channels == NULL || count == 0u) {
+        return false;
+    }
+    return nr_jam_begin(dev, channels, count);
+}
+
+bool triada_nrf_jam_start_list(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg,
+                               const uint8_t* channels, size_t count) {
+    if (dev == NULL || dev->spi_txrx == NULL || cfg == NULL || channels == NULL || count == 0u) {
+        return false;
+    }
+    nr_jam_cfg_apply(dev, cfg);
+    if (count > 128u) {
+        count = 128u;
+    }
+    return nr_jam_begin(dev, channels, count);
 }
 
 /* Statistical per-hop cost used when micros() is unavailable. */

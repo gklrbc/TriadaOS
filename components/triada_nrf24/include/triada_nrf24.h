@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 /* triada_nrf24 - nRF24L01+ backend for TriadaOS.
  *
  * Transport-driven driver: every device access goes through the SPI/CE/delay
@@ -188,6 +188,13 @@ const char* triada_nrf_jam_strategy_name(triada_nrf_jam_strategy_t strategy);
 /* Configure the radio and start jamming. AUTO strategy is resolved to the
  * preset default. Returns false on invalid input or a failed SPI transfer. */
 bool triada_nrf_jam_start(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg);
+
+/* Same as triada_nrf_jam_start() but jams an explicit channel list (targeted
+ * jamming: scanned Wi-Fi AP band, RPD activity top channels, ...). channels[]
+ * must stay valid while the jammer runs (the driver keeps the pointer).
+ * Entries must be valid nRF24 channels (0..125); count is capped at 128. */
+bool triada_nrf_jam_start_list(triada_nrf24_t* dev, const triada_nrf_jam_cfg_t* cfg,
+                               const uint8_t* channels, size_t count);
 
 /* Hold the bus (spi_lock) around this call; runs hops until budget_us elapsed.
  * Always performs at least one hop per call (bounded at 20000 hops). */
