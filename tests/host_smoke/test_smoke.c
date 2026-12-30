@@ -349,20 +349,27 @@ static void tour_ir(void) {
     advance(260);
     /* Universal remotes (synthetic TV library: Power x3, Mute x1, Fade x0) */
     k_down();
-    k_ok(); /* Universal remotes -> categories */
+    k_ok(); /* Universal remotes -> categories (row 0 = Speed: Slow 0.8s) */
     advance(300);
+    k_ok(); /* Speed: Slow -> Fast 0.3s */
+    k_ok(); /* Speed: Fast -> Turbo */
+    k_right(); /* Speed: Turbo -> Slow */
+    k_left(); /* Speed: Slow -> Turbo */
+    k_down(); /* TVs */
     k_ok(); /* TVs -> buttons */
     advance(300);
-    k_ok(); /* Power -> brute-force test screen */
-    advance(1000); /* auto-scan sends the first candidates */
-    k_ok(); /* pause */
-    advance(150);
+    k_ok(); /* Power -> brute-force test screen (Turbo) */
+    advance(300); /* Turbo sweeps the 3 candidates back-to-back -> DONE */
+    k_ok(); /* DONE: restart */
+    advance(100);
+    k_oklong(); /* hold SEL: speed Turbo -> Slow */
+    advance(100);
     k_down(); /* next candidate + send */
     k_left(); /* previous candidate + send */
     k_right(); /* next candidate + send */
     k_ok(); /* resend current */
     advance(150);
-    k_up(); /* resume auto-scan */
+    k_up(); /* resume auto-scan at Slow */
     advance(1000);
     k_back(); /* -> buttons */
     advance(260);
@@ -372,14 +379,14 @@ static void tour_ir(void) {
     advance(200);
     k_back(); /* -> categories */
     advance(260);
-    k_down();
+    k_down(); /* Audio */
     k_ok(); /* Audio -> buttons (asset missing -> all zero) */
     advance(300);
     k_ok(); /* toast No signals */
     advance(200);
-    k_back();
+    k_back(); /* -> categories */
     advance(260);
-    k_back();
+    k_back(); /* -> root menu */
     advance(260);
     /* IR jammer (root selection is still on Universal) */
     k_down();

@@ -692,8 +692,23 @@ static TriadaScreen* ir_detail_screen(void) {
 /* ------------------------------------------------------------------------- */
 
 #define IR_UNIV_MAX_CANDS 512
-#define IR_UNIV_STEP_MS 800u
 #define IR_UNIV_MAX_CATS 16
+
+/* Send cadence for the brute-force sweep: Slow leaves time to watch the
+ * device react (pause on the right signal), Fast is a quick sweep, Turbo
+ * fires back-to-back (every encoded frame carries its own inter-frame gap). */
+typedef struct {
+    const char* label;
+    uint16_t step_ms;
+} ir_univ_speed_t;
+
+static const ir_univ_speed_t k_univ_speeds[] = {
+    {"Slow 0.8s", 800},
+    {"Fast 0.3s", 300},
+    {"Turbo", 0},
+};
+#define IR_UNIV_SPEED_COUNT ((int)(sizeof(k_univ_speeds) / sizeof(k_univ_speeds[0])))
+static uint8_t s_univ_speed_idx;
 
 static size_t s_univ_offsets[IR_UNIV_MAX_CANDS];
 static size_t s_univ_cat_counts[IR_UNIV_MAX_CATS];
@@ -703,6 +718,11 @@ static TriadaList s_univ_btn_list;
 static const triada_ir_universal_category_t* s_univ_cat;
 static char s_univ_title[48];
 static int s_univ_btn_idx;
+static void ir_univ_cycle_speed(int delta, TriadaUi* ui, uint32_t now_ms);
+
+static uint16_t ir_univ_step_ms(void) {
+    return k_univ_speeds[s_univ_speed_idx].step_ms;
+}
 
 /* "Power_on" -> "Power on" for display. */
 static void ir_univ_pretty(const char* raw, char* out, size_t cap) {
@@ -748,7 +768,8 @@ static void ir_univ_cats_enter(TriadaScreen* scr, TriadaUi* ui) {
             s_univ_cat_counts[i] = ir_univ_count(data, len, cat->buttons[0]);
         }
     }
-    ui_list_init(&s_univ_cat_list, (int)nc, apps_rows(ui));
+    /* Row 0 is the send-speed setting, categories follow. */
+    ui_list_init(&s_univ_cat_list, (int)nc + 1, apps_rows(ui));
     ui->dirty = true;
 }
 
@@ -766,9 +787,22 @@ static bool ir_univ_cats_input(
         if(ui_list_move(&s_univ_cat_list, +1, false)) ui->dirty = true;
         return true;
     }
+    if(key == TRIADA_KEY_LEFT && ev == TRIADA_KEY_SHORT) {
+        if(s_univ_cat_list.sel == 0) ir_univ_cycle_speed(-1, ui, ui_millis(ui));
+        return true;
+    }
+    if(key == TRIADA_KEY_RIGHT && ev == TRIADA_KEY_SHORT) {
+        if(s_univ_cat_list.sel == 0) ir_univ_cycle_speed(+1, ui, ui_millis(ui));
+        return true;
+    }
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
         if(s_univ_cat_list.count <= 0) return true;
-        s_univ_cat = triada_ir_universal_get((size_t)s_univ_cat_list.sel);
+        int sel = s_univ_cat_list.sel;
+        if(sel <= 0) {
+            ir_univ_cycle_speed(+1, ui, ui_millis(ui));
+            return true;
+        }
+        s_univ_cat = triada_ir_universal_get((size_t)(sel - 1));
         if(!s_univ_cat) return true;
         snprintf(s_univ_title, sizeof(s_univ_title), "%s", s_univ_cat->title);
         ui_push(ui, ir_univ_btns_screen(), +1);
@@ -788,15 +822,22 @@ static void ir_univ_cats_row(
     uint16_t* value_color) {
     TriadaUi* ui = (TriadaUi*)ctx;
     (void)selected;
-    const triada_ir_universal_category_t* cat = triada_ir_universal_get((size_t)index);
+    if(index == 0) {
+        snprintf(label, label_cap, "Speed");
+        snprintf(value, value_cap, "%s", k_univ_speeds[s_univ_speed_idx].label);
+        *value_color = ui->th->accent_hi;
+        return;
+    }
+    int ci = index - 1;
+    const triada_ir_universal_category_t* cat = triada_ir_universal_get((size_t)ci);
     if(!cat) {
         label[0] = '\0';
         value[0] = '\0';
         return;
     }
     snprintf(label, label_cap, "%s", cat->title);
-    if(index >= 0 && index < IR_UNIV_MAX_CATS && s_univ_cat_counts[index] > 0) {
-        snprintf(value, value_cap, "%u sets", (unsigned)s_univ_cat_counts[index]);
+    if(ci >= 0 && ci < IR_UNIV_MAX_CATS && s_univ_cat_counts[ci] > 0) {
+        snprintf(value, value_cap, "%u sets", (unsigned)s_univ_cat_counts[ci]);
         *value_color = ui->th->accent_hi;
     } else {
         snprintf(value, value_cap, "-");
@@ -822,7 +863,7 @@ static const TriadaScreenOps k_ir_univ_cats_ops = {
 static TriadaScreen k_ir_univ_cats = {
     .ops = &k_ir_univ_cats_ops,
     .title = "Universal remotes",
-    .hints = "UP/DW move   SEL open   hold UP back",
+    .hints = "UP/DW move   SEL open/cycle   hold UP back",
 };
 
 static TriadaScreen* ir_univ_cats_screen(void) {
@@ -938,13 +979,26 @@ static uint8_t s_bf_state;
 static bool s_bf_need_send;
 static uint32_t s_bf_next_ms;
 
+static void ir_univ_cycle_speed(int delta, TriadaUi* ui, uint32_t now_ms) {
+    int n = IR_UNIV_SPEED_COUNT;
+    s_univ_speed_idx = (uint8_t)(((int)s_univ_speed_idx + delta + n) % n);
+    /* While running, restart the dwell timer with the new cadence. */
+    if(s_bf_state == IR_UNIV_BF_RUN && s_bf_count > 0 && !s_bf_need_send) {
+        s_bf_next_ms = now_ms + ir_univ_step_ms();
+    }
+    char msg[32];
+    snprintf(msg, sizeof(msg), "Speed: %s", k_univ_speeds[s_univ_speed_idx].label);
+    triada_ui_toast(ui, msg);
+    ui->dirty = true;
+}
+
 static void ir_univ_bf_hints(void) {
     if(s_bf_state == IR_UNIV_BF_RUN) {
-        k_ir_univ_test.hints = "SEL pause   hold UP back";
+        k_ir_univ_test.hints = "SEL pause  hold SEL speed  hold UP back";
     } else if(s_bf_state == IR_UNIV_BF_PAUSE) {
         k_ir_univ_test.hints = "SEL send DW/LEFT step UP resume hold UP back";
     } else {
-        k_ir_univ_test.hints = "SEL restart   hold UP back";
+        k_ir_univ_test.hints = "SEL restart  hold SEL speed  hold UP back";
     }
 }
 
@@ -1026,7 +1080,7 @@ static bool ir_univ_bf_tick(TriadaScreen* scr, TriadaUi* ui, uint32_t now_ms) {
         return true;
     }
     ir_univ_bf_send(s_bf_idx);
-    s_bf_next_ms = now_ms + IR_UNIV_STEP_MS;
+    s_bf_next_ms = now_ms + ir_univ_step_ms();
     ui->dirty = true;
     return true;
 }
@@ -1038,6 +1092,11 @@ static bool ir_univ_bf_input(
     TriadaKeyEvent ev) {
     (void)scr;
     if(s_bf_count <= 0) return false;
+    if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_LONG) {
+        /* Hold SEL cycles the sweep speed without leaving the test screen. */
+        ir_univ_cycle_speed(+1, ui, ui_millis(ui));
+        return true;
+    }
     if(key == TRIADA_KEY_OK && ev == TRIADA_KEY_SHORT) {
         if(s_bf_state == IR_UNIV_BF_RUN) {
             s_bf_state = IR_UNIV_BF_PAUSE;
@@ -1111,6 +1170,9 @@ static void ir_univ_bf_draw(TriadaScreen* scr, TriadaUi* ui, TriadaCanvas* c) {
         snprintf(pr, sizeof(pr), "Signal: %s", s_bf_proto);
         gfx_text(c, x + 12, y + 60, pr, th->font_text, th->dim);
     }
+    const char* spd = k_univ_speeds[s_univ_speed_idx].label;
+    gfx_text(c, x + w - 12 - gfx_text_width(spd, th->font_text), y + 60, spd, th->font_text,
+             th->accent_hi);
     const int py = y + h - 22;
     const int sw = w - 24;
     gfx_fill_round_rect(c, x + 12, py, sw, 8, 3, th->border);

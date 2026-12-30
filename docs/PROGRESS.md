@@ -405,3 +405,19 @@
   GPIO17 снова floating/weak-PU. Полярность (`invert_out=false`) и `eot_level=0` корректны.
 - Минимальный фикс: парк GPIO17 в output LOW (1) в `furi_hal_init_early()` после блока NRF24_CE и
   (2) в конце `furi_hal_infrared_async_tx_wait_termination()` после `ir_state = InfraredStateIdle`.
+
+### Одиннадцатый раунд (30.12): Universal remotes — режимы скорости
+- В категориях Universal remotes первой строкой добавлена настройка **Speed** (SEL или
+  LEFT/RIGHT переключают): `Slow 0.8s` (как было — успеваешь понять, какой сигнал сработал),
+  `Fast 0.3s` (быстрый перебор), `Turbo` (без паузы, сигналы идут вплотную; у каждого кадра
+  свой межкадровый gap в таймингах). По умолчанию Slow.
+- На экране перебора текущий режим показан справа от `Signal: <протокол>`; удержание SEL
+  (`OK LONG`) циклит скорость прямо на экране перебора (RUN/PAUSE/DONE), таймер следующей
+  отправки пересчитывается под новую скорость; тост `Speed: ...`.
+- Подсказки: RUN — `SEL pause  hold SEL speed  hold UP back`; DONE — `SEL restart  hold SEL
+  speed  hold UP back`; на категориях — `SEL open/cycle`.
+- Тесты: `host_smoke` ASan PASS (тур: Speed Slow→Fast→Turbo→Slow→Turbo, Turbo-проход 3
+  кандидатов до DONE, рестарт, hold SEL Turbo→Slow, шаги/повтор/резюм, пустая кнопка, категория
+  без ассета). Прошивка: `triadaos.bin` 0x233500, merged `triadaos_merged.bin` 2 438 400 Б,
+  SHA-256 `53FEB751348A5E1559240BCEBF9374278F5CB44235450BE10DFA8CA8CED4ADDF` (залито на SD
+  `F:\firmware\triadaos_merged.bin`).

@@ -57,8 +57,9 @@ press Reset while holding UP.
   library on SD (`/ext/infrared/`) - selecting a saved signal transmits it immediately (hold
   SEL for the details card), **Universal remotes** (full Momentum port: TVs, Audio, Projectors,
   LEDs, Fans, ACs, Blu-ray/DVD, Monitors, Digital Signs; the 9 `.ir` databases are baked into
-  the firmware, SEL on a button brute-forces every matching remote with pause / step / resend),
-  IR jammer (active-high blaster LEDs, parked off in idle).
+  the firmware, SEL on a button brute-forces every matching remote with speed modes
+  Slow 0.8 s / Fast 0.3 s / Turbo (Speed row in Universal, hold SEL on the test screen to
+  cycle) and pause / step / resend), IR jammer (active-high blaster LEDs, parked off in idle).
 - **Files**: SD browser with text / hex preview of files (first 1 KB).
 - **System**: menu with vector icons, theme picker, USB log level (off/error/warn/info/debug),
   low-battery warning + auto sleep.
